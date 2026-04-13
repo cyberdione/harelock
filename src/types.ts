@@ -56,10 +56,10 @@ export interface VaultClient {
   delete(): Promise<void>;
 
   // ── Pages (async — RTT in iframe mode, microtask in process mode) ────────
-  pageGet(name: string, key: string): Promise<string | null>;
-  pageSet(name: string, key: string, value: string): Promise<void>;
-  pageDelete(name: string, key: string): Promise<void>;
-  pageEntries(name: string): Promise<Record<string, string>>;
+  pageGetBytes(name: string, key: string): Promise<Uint8Array | null>;
+  pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void>;
+  pageDeleteBytes(name: string, key: string): Promise<void>;
+  pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>>;
 
   // ── Identity ──────────────────────────────────────────────────────────────
   identityOpen(purpose: string): Promise<IdentityHandleClient>;

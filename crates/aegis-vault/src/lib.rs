@@ -16,6 +16,10 @@ mod format;
 mod identity;
 mod page;
 
+pub mod page_state_capnp {
+    include!(concat!(env!("OUT_DIR"), "/page_state_capnp.rs"));
+}
+
 use crate::crypto::{
     argon2id_derive, decrypt_root_seed, encrypt_root_seed, hkdf_expand_32, hmac_sha256,
 };
@@ -188,7 +192,6 @@ impl Vault {
     // ── Pages ───────────────────────────────────────────────────────────────
 
     /// Decrypt a page from its IDB blob and load it into memory.
-    /// Subsequent `pageGet`/`pageSet` calls operate on the loaded state.
     #[wasm_bindgen(js_name = pageLoad)]
     pub fn page_load(&mut self, name: &str, ciphertext: &[u8]) -> Result<(), JsError> {
         let state = decrypt_page(name, ciphertext, &self.root_seed)?;
@@ -196,44 +199,44 @@ impl Vault {
         Ok(())
     }
 
-    /// Look up a key in a page. Returns `null` for absent keys or unloaded
-    /// pages. (To distinguish "page not loaded" from "key not in page", call
-    /// `pageEntries(name)` first.)
-    #[wasm_bindgen(js_name = pageGet)]
-    pub fn page_get(&self, name: &str, key: &str) -> Option<String> {
-        self.pages.get(name).and_then(|p| p.get(key).cloned())
+    /// Look up a key in a page. Returns `null` for absent keys or unloaded pages.
+    #[wasm_bindgen(js_name = pageGetBytes)]
+    pub fn page_get_bytes(&self, name: &str, key: &str) -> Option<Vec<u8>> {
+        self.pages.get(name).and_then(|p| p.get(key).map(|v| v.to_vec()))
     }
 
-    /// Set a key in a page. Auto-creates the in-memory page if it doesn't
-    /// exist yet. The change is *not* persisted until the caller invokes
-    /// `pageEncrypt(name)` and writes the resulting blob to IDB themselves.
-    #[wasm_bindgen(js_name = pageSet)]
-    pub fn page_set(&mut self, name: &str, key: &str, value: &str) {
+    /// Set a key in a page. Auto-creates the in-memory page if it doesn't exist yet.
+    /// The change is not persisted until the caller invokes `pageEncrypt(name)`.
+    #[wasm_bindgen(js_name = pageSetBytes)]
+    pub fn page_set_bytes(&mut self, name: &str, key: &str, value: &[u8]) {
         self.pages
             .entry(name.to_owned())
             .or_default()
-            .set(key, value);
+            .set(key, value.to_vec());
     }
 
     /// Delete a key from a page. No-op if the page or key doesn't exist.
-    #[wasm_bindgen(js_name = pageDelete)]
-    pub fn page_delete(&mut self, name: &str, key: &str) {
+    #[wasm_bindgen(js_name = pageDeleteBytes)]
+    pub fn page_delete_bytes(&mut self, name: &str, key: &str) {
         if let Some(p) = self.pages.get_mut(name) {
             p.delete(key);
         }
     }
 
-    /// Return all entries in a page as a JS object `{ key: value, ... }`.
+    /// Return all entries in a page as a JS object `{ key: Uint8Array, ... }`.
     /// Empty object for absent / unloaded pages.
-    #[wasm_bindgen(js_name = pageEntries)]
-    pub fn page_entries(&self, name: &str) -> Result<JsValue, JsError> {
-        let map: BTreeMap<&String, &String> = self
-            .pages
-            .get(name)
-            .map(|p| p.entries.iter().collect())
-            .unwrap_or_default();
-        serde_wasm_bindgen::to_value(&map)
-            .map_err(|_| VaultError::Internal("page entries serialize").into())
+    #[wasm_bindgen(js_name = pageEntriesBytes)]
+    pub fn page_entries_bytes(&self, name: &str) -> Result<JsValue, JsError> {
+        use js_sys::{Object, Uint8Array};
+        let obj = Object::new();
+        if let Some(page) = self.pages.get(name) {
+            for (k, v) in &page.entries {
+                let arr = Uint8Array::from(v.as_slice());
+                js_sys::Reflect::set(&obj, &k.into(), &arr.into())
+                    .map_err(|_| VaultError::Internal("pageEntriesBytes reflect set failed"))?;
+            }
+        }
+        Ok(obj.into())
     }
 
     /// Encrypt the in-memory page state for IDB write. Increments the page's
@@ -380,20 +383,14 @@ mod tests {
     #[test]
     fn pages_roundtrip_within_session() {
         let mut v = Vault::create_new("pw", None).unwrap();
-        v.page_set("auth", "refresh_token", "abc123");
-        v.page_set("auth", "client_id", "client-xyz");
+        v.page_set_bytes("auth", "refresh_token", b"abc123");
+        v.page_set_bytes("auth", "client_id", b"client-xyz");
         let blob = v.page_encrypt("auth").unwrap();
 
         let mut v2 = Vault::unlock(&v.meta_blob(), "pw", None).unwrap();
         v2.page_load("auth", &blob).unwrap();
-        assert_eq!(
-            v2.page_get("auth", "refresh_token"),
-            Some("abc123".to_string())
-        );
-        assert_eq!(
-            v2.page_get("auth", "client_id"),
-            Some("client-xyz".to_string())
-        );
+        assert_eq!(v2.page_get_bytes("auth", "refresh_token"), Some(b"abc123".to_vec()));
+        assert_eq!(v2.page_get_bytes("auth", "client_id"), Some(b"client-xyz".to_vec()));
     }
 
     #[test]
