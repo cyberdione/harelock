@@ -5,11 +5,12 @@
 //! cryptographically independent keys with no observable relationship even
 //! if a single per-purpose private key is later compromised.
 //!
-//! Signing is **always domain-separated**: the bytes-to-be-signed are
-//! transformed into `Ed25519ph` over `SHA-512(purpose_tag || canonical_bytes)`
-//! where `purpose_tag = b"aegis-purpose-v1\0" || varint(purpose.len()) || purpose`.
-//! This makes cross-protocol attacks (one purpose's signing oracle producing
-//! valid signatures for another purpose's protocol) structurally impossible.
+//! HKDF derivation: `HKDF(root_seed, purpose_bytes)` — no prefix.
+//! The purpose string IS the domain separator.
+//!
+//! Signing is domain-separated: the bytes-to-be-signed are transformed into
+//! `SHA-512(purpose_len || purpose || canonical_bytes)` before Ed25519 signing.
+//! This makes cross-protocol attacks structurally impossible.
 
 use crate::crypto::hkdf_expand_32;
 use crate::error::VaultError;
@@ -23,11 +24,6 @@ use zeroize::{Zeroize, Zeroizing};
 pub const ED25519_PK_LEN: usize = 32;
 /// Length of an Ed25519 signature.
 pub const ED25519_SIG_LEN: usize = 64;
-
-/// HKDF info tag prefix used to derive a per-purpose key from the root seed.
-const PURPOSE_HKDF_TAG: &str = "aegis-purpose-key-v1\0";
-/// Domain-separation prefix prepended to canonical bytes before signing.
-const PURPOSE_DOMAIN_TAG: &[u8] = b"aegis-purpose-v1\0";
 
 /// A derived per-purpose Ed25519 signing key. Owned, zeroizing on drop.
 pub struct PurposeIdentity {
@@ -47,15 +43,9 @@ impl PurposeIdentity {
                 "purpose must be at most 255 bytes",
             ));
         }
-        // info = "aegis-purpose-key-v1\0" || purpose_bytes
-        // We don't varint-prefix here because PURPOSE_HKDF_TAG ends in NUL,
-        // so concatenation is unambiguous and the purpose is the only data
-        // after the tag.
-        let mut info = Vec::with_capacity(PURPOSE_HKDF_TAG.len() + purpose.len());
-        info.extend_from_slice(PURPOSE_HKDF_TAG.as_bytes());
-        info.extend_from_slice(purpose.as_bytes());
-
-        let derived = hkdf_expand_32(root_seed, &info);
+        // HKDF derivation: info = purpose_bytes (no prefix).
+        // The purpose string IS the domain separator.
+        let derived = hkdf_expand_32(root_seed, purpose.as_bytes());
         // ed25519-dalek SigningKey takes a 32-byte seed. Auto-deref turns
         // &Zeroizing<[u8; 32]> into &[u8; 32].
         let signing_key = SigningKey::from_bytes(&derived);
@@ -97,10 +87,9 @@ impl Drop for PurposeIdentity {
 }
 
 /// Build the SHA-512 prehash that gets signed.
-/// Layout: SHA-512( "aegis-purpose-v1\0" || (purpose.len() as u8) || purpose || canonical_bytes )
+/// Layout: SHA-512( (purpose.len() as u8) || purpose || canonical_bytes )
 fn build_prehash(purpose: &str, canonical_bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut hasher = Sha512::new();
-    hasher.update(PURPOSE_DOMAIN_TAG);
     // 1-byte length prefix; we already enforced purpose.len() <= 255 in derive().
     hasher.update([purpose.len() as u8]);
     hasher.update(purpose.as_bytes());
