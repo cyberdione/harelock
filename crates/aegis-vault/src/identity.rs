@@ -61,17 +61,14 @@ impl PurposeIdentity {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    /// Sign canonical bytes under domain separation.
+    /// Sign canonical bytes with the derived Ed25519 key.
     ///
-    /// The signature is over `SHA-512(purpose_tag || canonical_bytes)` using
-    /// the Ed25519ph (prehash) construction. Verifiers MUST replicate the
-    /// same prehash; the public verification helper `verify_purpose` does so.
+    /// Signs `canonical_bytes` directly — domain separation is the caller's
+    /// responsibility (e.g., Cap'n Proto canonical envelope serialization).
+    /// This matches the native server verification path which verifies
+    /// `Ed25519(pubkey, canonical_bytes)` without prehashing.
     pub fn sign(&self, canonical_bytes: &[u8]) -> [u8; ED25519_SIG_LEN] {
-        let prehash = build_prehash(&self.purpose, canonical_bytes);
-        // Ed25519ph context can be empty since the purpose is already in the
-        // prehash. We use plain `sign(...)` over the prehash digest output —
-        // simpler and unambiguous, since the prehash already binds the purpose.
-        let sig = self.signing_key.sign(&prehash);
+        let sig = self.signing_key.sign(canonical_bytes);
         sig.to_bytes()
     }
 }
@@ -86,27 +83,12 @@ impl Drop for PurposeIdentity {
     }
 }
 
-/// Build the SHA-512 prehash that gets signed.
-/// Layout: SHA-512( (purpose.len() as u8) || purpose || canonical_bytes )
-fn build_prehash(purpose: &str, canonical_bytes: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut hasher = Sha512::new();
-    // 1-byte length prefix; we already enforced purpose.len() <= 255 in derive().
-    hasher.update([purpose.len() as u8]);
-    hasher.update(purpose.as_bytes());
-    hasher.update(canonical_bytes);
-    let digest = hasher.finalize();
-    let mut out = Zeroizing::new(Vec::with_capacity(64));
-    out.extend_from_slice(&digest);
-    out
-}
-
-/// Verify a signature produced by `PurposeIdentity::sign`. Provided as a
-/// helper for tests; consumers normally verify on the server using the same
-/// prehash construction independently.
+/// Verify a signature produced by `PurposeIdentity::sign`.
+/// Signs raw canonical_bytes with Ed25519 — no prehash.
 #[cfg(test)]
 pub fn verify_purpose(
     pubkey: &[u8; ED25519_PK_LEN],
-    purpose: &str,
+    _purpose: &str,
     canonical_bytes: &[u8],
     signature: &[u8; ED25519_SIG_LEN],
 ) -> bool {
@@ -114,9 +96,8 @@ pub fn verify_purpose(
     let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
-    let prehash = build_prehash(purpose, canonical_bytes);
     let sig = Signature::from_bytes(signature);
-    vk.verify(&prehash, &sig).is_ok()
+    vk.verify(canonical_bytes, &sig).is_ok()
 }
 
 #[cfg(test)]
@@ -162,11 +143,12 @@ mod tests {
     fn cross_purpose_signature_does_not_verify() {
         let seed = [0x99; 32];
         let id_a = PurposeIdentity::derive(&seed, "purpose-a").unwrap();
+        let id_b = PurposeIdentity::derive(&seed, "purpose-b").unwrap();
         let msg = b"identical bytes";
         let sig_a = id_a.sign(msg);
-        // Even though purpose-a's pubkey is unchanged, its signature over
-        // identical bytes does NOT verify under a "purpose-b" prehash.
-        assert!(!verify_purpose(&id_a.pubkey(), "purpose-b", msg, &sig_a));
+        // Cross-purpose protection: purpose-a's signature does NOT verify
+        // under purpose-b's pubkey because HKDF derives different keys.
+        assert!(!verify_purpose(&id_b.pubkey(), "purpose-b", msg, &sig_a));
     }
 
     #[test]
