@@ -507,6 +507,9 @@ export class AegisVault implements VaultClient {
  * `pageLoad` (or implicitly created on first `pageSet`).
  */
 export const WELL_KNOWN_PAGES = ['hosts', 'auth', 'llm', 'prefs'] as const;
+
+/** Purpose label for the device identity key used in anonymous enrollment. */
+export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 export type WellKnownPage = (typeof WELL_KNOWN_PAGES)[number];
 
 /**
