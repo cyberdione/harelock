@@ -21,7 +21,8 @@ pub mod page_state_capnp {
 }
 
 use crate::crypto::{
-    argon2id_derive, decrypt_root_seed, encrypt_root_seed, hkdf_expand_32, hmac_sha256,
+    aead_decrypt, aead_encrypt_with_iv, argon2id_derive, decrypt_root_seed, encrypt_root_seed,
+    hkdf_expand_32, hmac_sha256,
 };
 use crate::error::VaultError;
 use crate::format::{
@@ -276,20 +277,25 @@ impl Vault {
     }
 
     pub(crate) fn issue_capability_impl(&self) -> Result<CapabilityBundle, VaultError> {
-        let mut token = [0u8; 32];
-        getrandom::getrandom(&mut token).map_err(|_| VaultError::Internal("getrandom"))?;
+        let mut token = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(token.as_mut()).map_err(|_| VaultError::Internal("getrandom"))?;
 
         let mut iv = [0u8; AEAD_NONCE_LEN];
         getrandom::getrandom(&mut iv).map_err(|_| VaultError::Internal("getrandom"))?;
 
-        let wrapping_key = hkdf_expand_32(&token, b"aegis-capability-v1");
-        let ct = encrypt_root_seed(&wrapping_key, &iv, &self.root_seed)?;
+        // Distinct AAD from the meta-blob path ("aegis-root-seed-v1") so a
+        // capability blob cannot be replayed as a meta record and vice versa.
+        let wrapping_key = hkdf_expand_32(token.as_ref(), b"aegis-capability-v1");
+        let ct = aead_encrypt_with_iv(&wrapping_key, &iv, self.root_seed.as_ref(), b"aegis-root-seed-capability-v1")?;
+        if ct.len() != ROOT_SEED_CT_LEN {
+            return Err(VaultError::Internal("unexpected capability ciphertext length"));
+        }
 
         let mut blob = Vec::with_capacity(AEAD_NONCE_LEN + ROOT_SEED_CT_LEN);
         blob.extend_from_slice(&iv);
         blob.extend_from_slice(&ct);
 
-        Ok(CapabilityBundle { token: token.to_vec(), blob })
+        Ok(CapabilityBundle { token: Zeroizing::new(token.to_vec()), blob })
     }
 
     /// Unlock a vault from a capability token + blob without the passphrase.
@@ -312,6 +318,9 @@ impl Vault {
         blob: &[u8],
         meta_blob: &[u8],
     ) -> Result<Vault, VaultError> {
+        if token.len() != 32 {
+            return Err(VaultError::Format("capability token wrong length"));
+        }
         let expected_len = AEAD_NONCE_LEN + ROOT_SEED_CT_LEN;
         if blob.len() != expected_len {
             return Err(VaultError::Format("capability blob wrong length"));
@@ -319,11 +328,16 @@ impl Vault {
         let iv: [u8; AEAD_NONCE_LEN] = blob[..AEAD_NONCE_LEN]
             .try_into()
             .map_err(|_| VaultError::Format("capability blob iv"))?;
-        let ct: [u8; ROOT_SEED_CT_LEN] = blob[AEAD_NONCE_LEN..]
-            .try_into()
-            .map_err(|_| VaultError::Format("capability blob ct"))?;
+        let ct = &blob[AEAD_NONCE_LEN..];
+        // Must mirror the AAD used in issue_capability_impl.
         let wrapping_key = hkdf_expand_32(token, b"aegis-capability-v1");
-        let root_seed = decrypt_root_seed(&wrapping_key, &iv, &ct)?;
+        let pt = aead_decrypt(&wrapping_key, &iv, ct, b"aegis-root-seed-capability-v1")
+            .map_err(|_| VaultError::Aead)?;
+        if pt.len() != ROOT_SEED_LEN {
+            return Err(VaultError::Internal("unexpected capability plaintext length"));
+        }
+        let mut root_seed = Zeroizing::new([0u8; ROOT_SEED_LEN]);
+        root_seed.copy_from_slice(&pt);
         Ok(Vault { root_seed, meta_blob: meta_blob.to_vec(), pages: BTreeMap::new() })
     }
 }
@@ -337,7 +351,7 @@ impl Vault {
 /// and the `blob` (stored in IDB). Neither half is useful without the other.
 #[wasm_bindgen]
 pub struct CapabilityBundle {
-    token: Vec<u8>,
+    token: Zeroizing<Vec<u8>>,
     blob: Vec<u8>,
 }
 
@@ -346,7 +360,7 @@ impl CapabilityBundle {
     /// 32-byte random session token. Store in sessionStorage.
     #[wasm_bindgen(getter)]
     pub fn token(&self) -> Vec<u8> {
-        self.token.clone()
+        self.token.to_vec()
     }
 
     /// Encrypted root seed blob. Store in IDB alongside `meta-v1`.
@@ -542,6 +556,15 @@ mod tests {
         let bundle = v.issue_capability_impl().unwrap();
         let bad_token = vec![0u8; 32];
         assert!(Vault::unlock_with_capability_impl(&bad_token, &bundle.blob, &meta).is_err());
+    }
+
+    #[test]
+    fn capability_short_token_fails() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v.meta_blob();
+        let bundle = v.issue_capability_impl().unwrap();
+        let short_token = &bundle.token[..16];
+        assert!(Vault::unlock_with_capability_impl(short_token, &bundle.blob, &meta).is_err());
     }
 
     #[test]
