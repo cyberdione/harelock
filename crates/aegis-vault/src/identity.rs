@@ -8,17 +8,16 @@
 //! HKDF derivation: `HKDF(root_seed, purpose_bytes)` — no prefix.
 //! The purpose string IS the domain separator.
 //!
-//! Signing is domain-separated: the bytes-to-be-signed are transformed into
-//! `SHA-512(purpose_len || purpose || canonical_bytes)` before Ed25519 signing.
-//! This makes cross-protocol attacks structurally impossible.
+//! Signing uses raw Ed25519 over the caller-supplied canonical bytes.
+//! Cross-protocol protection comes from the per-purpose key derivation:
+//! a signature made under purpose A cannot verify under purpose B's pubkey.
 
 use crate::crypto::hkdf_expand_32;
 use crate::error::VaultError;
 #[cfg(test)]
 use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// Length of the Ed25519 public key.
 pub const ED25519_PK_LEN: usize = 32;
