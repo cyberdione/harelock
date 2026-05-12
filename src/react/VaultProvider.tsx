@@ -29,6 +29,8 @@ import type { VaultClient, VaultState } from '../types.js';
 export interface VaultActions {
   create: (passphrase: string, prfOutput?: Uint8Array) => Promise<void>;
   unlock: (passphrase: string, prfOutput?: Uint8Array) => Promise<void>;
+  unlockWithCapability: (token: Uint8Array) => Promise<void>;
+  issueCapability: () => Promise<Uint8Array>;
   startEphemeral: () => Promise<void>;
   lock: () => void;
   delete: () => Promise<void>;
@@ -69,6 +71,8 @@ export function VaultProvider({ children, instance = vault }: VaultProviderProps
     () => ({
       create: (pw, prf) => instance.create(pw, prf),
       unlock: (pw, prf) => instance.unlock(pw, prf),
+      unlockWithCapability: (token) => instance.unlockWithCapability(token),
+      issueCapability: () => instance.issueCapability(),
       startEphemeral: () => instance.startEphemeral(),
       lock: () => instance.lock(),
       delete: () => instance.delete(),
