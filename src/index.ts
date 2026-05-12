@@ -26,6 +26,7 @@
 
 import initWasm, {
   Vault as WasmVault,
+  CapabilityBundle as WasmCapabilityBundle,
   IdentityHandle as WasmIdentityHandle,
 } from '../pkg/aegis_vault.js';
 
@@ -53,6 +54,7 @@ export type { PageCodec } from './typed-page.js';
 const VAULT_DB = 'aegis-vault';
 const VAULT_STORE = 'vault';
 const META_KEY = 'meta-v1';
+const CAPABILITY_KEY = 'capability-v1';
 const PAGE_KEY_PREFIX = 'page:';
 
 let _db: IDBDatabase | null = null;
@@ -118,6 +120,16 @@ async function idbGetAllPages(): Promise<Map<string, Uint8Array>> {
       resolve(result);
     };
     req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbDelete(key: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(VAULT_STORE, 'readwrite');
+    tx.objectStore(VAULT_STORE).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 }
 
@@ -304,6 +316,44 @@ export class AegisVault implements VaultClient {
     this.setState({ locked: false, persistent: true });
   }
 
+  async unlockWithCapability(token: Uint8Array): Promise<void> {
+    await loadVaultWasm();
+    if (this.inner) {
+      throw new Error('Vault is already unlocked; call lock() first');
+    }
+    const meta = await idbGet(META_KEY);
+    if (!meta) {
+      throw new Error('No vault exists');
+    }
+    const blob = await idbGet(CAPABILITY_KEY);
+    if (!blob) {
+      throw new Error('No capability token stored');
+    }
+    const v = WasmVault.unlockWithCapability(token, blob, meta);
+    this.inner = v;
+    const pages = await idbGetAllPages();
+    for (const [name, pageBlob] of pages) {
+      try {
+        v.pageLoad(name, pageBlob);
+      } catch (_e) {
+        // corrupted page blob — skip
+      }
+    }
+    this.setState({ locked: false, persistent: true });
+  }
+
+  async issueCapability(): Promise<Uint8Array> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    const bundle: WasmCapabilityBundle = this.inner.issueCapability();
+    const token = new Uint8Array(bundle.token);
+    const blob = new Uint8Array(bundle.blob);
+    bundle.free();
+    await idbPut(CAPABILITY_KEY, blob);
+    return token;
+  }
+
   /**
    * Unlock an existing persistent vault from its IDB-stored meta blob.
    * Throws if no vault exists, if the passphrase is wrong, or if WebAuthn
@@ -367,6 +417,7 @@ export class AegisVault implements VaultClient {
       this.inner.lock();
       this.inner = null;
     }
+    idbDelete(CAPABILITY_KEY).catch(() => {});
     this.setState({ locked: true, persistent: false });
   }
 
