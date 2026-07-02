@@ -416,12 +416,14 @@ impl IdentityHandle {
         self.inner.pubkey().to_vec()
     }
 
-    /// Sign canonical bytes under domain separation.
+    /// Sign canonical bytes with the derived per-purpose Ed25519 key.
     ///
-    /// The signature is over `Sha512(purpose_tag || canonical_bytes)`. A
+    /// The signature is raw Ed25519 over `canonical_bytes` — no prehash;
+    /// verifiers check `Ed25519(pubkey, canonical_bytes)` directly. A
     /// signature produced for purpose A will NOT verify against purpose B's
-    /// pubkey, even for identical canonical bytes. Verifiers must replicate
-    /// the same prehash; see README §"Signature verification".
+    /// pubkey (different derived keys), even for identical canonical bytes.
+    /// Within a purpose, message-level domain separation is the caller's
+    /// responsibility: frame or tag the bytes before signing.
     #[wasm_bindgen]
     pub fn sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
         self.inner.sign(canonical_bytes).to_vec()

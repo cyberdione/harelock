@@ -20,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DEVICE_PURPOSE` constant (`cyberdione-device-v1`) for ephemeral device enrollment.
 
 ### Changed — identity derivation and signing (breaking for derived keys/signatures)
-- HKDF purpose derivation no longer prefixes `aegis-purpose-key-v1\0`; the raw purpose string is the HKDF info/domain separator.
-- `PurposeIdentity::sign()` signs canonical bytes directly with Ed25519 — the custom SHA-512 prehash construction is removed, matching server-side `verify_strict` over raw envelope bytes.
-- No persisted-at-rest vault data embeds derived pubkeys, so vault blobs are unaffected; only externally-registered pubkeys/signatures from pre-0.4.0 derivation would mismatch (none known).
+- Identity derivation is now vault-independent and algorithm-agile: `HKDF-SHA256(salt = "aegis-identity-hkdf-v1", ikm = root_seed, info = "ed25519\0" || purpose)`. This restores the original-design domain separation that an interim raw-purpose scheme had removed (its interop rationale was mooted when hyprstream adopted its own, different HKDF salt as a security fix), keeps identity keys structurally disjoint from every storage-key derivation, and pre-binds the signature algorithm so a future ML-DSA-65 hybrid slot derives independently under `"ml-dsa-65\0"`.
+- Purpose strings are validated at the boundary: non-empty, ≤255 bytes, **no NUL bytes**, and the `aegis-` prefix is reserved for internal derivations.
+- `PurposeIdentity::sign()` signs canonical bytes directly with Ed25519 — the custom SHA-512 prehash construction is removed, matching server-side `verify_strict` over raw envelope bytes. Within a purpose, message framing is the caller's responsibility.
+- THREATMODEL.md rewritten to match: consumer profiles (Onion Shell high-adversary / key-manager), session-capability tradeoffs stated plainly, corrected signature/derivation claims, and the PQ/T hybrid posture (ML-DSA-65 dual-sign direction; ML-KEM-768 + X25519 for the reserved ECDH slot).
+- No persisted-at-rest vault data embeds derived pubkeys, so vault blobs are unaffected; externally-registered pubkeys from interim derivations (e.g. dev device enrollments) must re-enroll.
 
 ### Fixed
 - Capability hardening: distinct AAD for capability vs meta blobs, 32-byte token length guard, `Zeroizing` token field.

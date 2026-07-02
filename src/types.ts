@@ -89,12 +89,14 @@ export interface IdentityHandleClient {
   readonly pubkey: Uint8Array;
 
   /**
-   * Sign canonical bytes under domain separation.
+   * Sign canonical bytes with the derived per-purpose Ed25519 key.
    *
-   * The signature is over `SHA-512(purpose_tag || canonical_bytes)` using
-   * Ed25519. Cross-protocol attacks against other purposes' signing oracles
-   * are structurally impossible — a signature produced for purpose A does
-   * not verify under purpose B's pubkey even with identical canonical bytes.
+   * The signature is raw Ed25519 over `canonicalBytes` — no prehash;
+   * verifiers check `Ed25519(pubkey, canonicalBytes)` directly. A signature
+   * produced for purpose A does not verify under purpose B's pubkey
+   * (different derived keys). Within a purpose, message-level domain
+   * separation is the caller's responsibility: frame or tag the bytes
+   * before signing.
    */
   sign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 

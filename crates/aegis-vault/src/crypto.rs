@@ -50,6 +50,26 @@ pub fn hkdf_expand_32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// HKDF-SHA256 with an explicit extract salt. `salt` is a fixed
+/// domain-separation string, `ikm` is the input keying material, `info` is
+/// the per-derivation tag. Returns 32 bytes.
+///
+/// Unlike [`hkdf_expand_32`] (salt = none), the salt moves domain separation
+/// into the HKDF-Extract stage: two derivations from the same IKM under
+/// different salts produce unrelated PRKs, so their info namespaces cannot
+/// collide even in principle. Used for identity keys so they are structurally
+/// disjoint from every unsalted derivation (page keys, meta, capability).
+pub fn hkdf_salted_expand_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), ikm);
+    let mut out = Zeroizing::new([0u8; 32]);
+    // Same invariant as hkdf_expand_32: expand of 32 bytes cannot fail
+    // (limit is 255 * 32 = 8160 bytes).
+    #[allow(clippy::expect_used)]
+    hkdf.expand(info, out.as_mut_slice())
+        .expect("HKDF expand 32 bytes cannot fail");
+    out
+}
+
 /// HMAC-SHA256(key, data). Used to combine passphrase-derived bytes with
 /// WebAuthn PRF output before HKDF-expanding into the master key.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
