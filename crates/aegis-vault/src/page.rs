@@ -30,7 +30,7 @@ pub struct PageState {
 
 impl PageState {
     pub fn get(&self, key: &str) -> Option<&[u8]> {
-        self.entries.get(key).map(|v| v.as_slice())
+        self.entries.get(key).map(Vec::as_slice)
     }
 
     pub fn set(&mut self, key: &str, value: Vec<u8>) {
@@ -206,7 +206,10 @@ mod tests {
 
         let blob = encrypt_page("ssh-keys", &mut state, &root).unwrap();
         let decoded = decrypt_page("ssh-keys", &blob, &root).unwrap();
-        assert_eq!(decoded.get("id1"), Some(b"some binary data \x00\x01\x02".as_slice()));
+        assert_eq!(
+            decoded.get("id1"),
+            Some(b"some binary data \x00\x01\x02".as_slice())
+        );
     }
 
     #[test]

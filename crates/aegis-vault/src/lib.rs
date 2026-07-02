@@ -16,6 +16,9 @@ mod format;
 mod identity;
 mod page;
 
+// capnpc-generated code; exempt from the workspace panic-prevention lints
+// (the generated setters use unwrap() internally).
+#[allow(clippy::unwrap_used, clippy::expect_used, warnings)]
 pub mod page_state_capnp {
     include!(concat!(env!("OUT_DIR"), "/page_state_capnp.rs"));
 }
@@ -203,7 +206,9 @@ impl Vault {
     /// Look up a key in a page. Returns `null` for absent keys or unloaded pages.
     #[wasm_bindgen(js_name = pageGetBytes)]
     pub fn page_get_bytes(&self, name: &str, key: &str) -> Option<Vec<u8>> {
-        self.pages.get(name).and_then(|p| p.get(key).map(|v| v.to_vec()))
+        self.pages
+            .get(name)
+            .and_then(|p| p.get(key).map(<[u8]>::to_vec))
     }
 
     /// Set a key in a page. Auto-creates the in-memory page if it doesn't exist yet.
@@ -286,16 +291,26 @@ impl Vault {
         // Distinct AAD from the meta-blob path ("aegis-root-seed-v1") so a
         // capability blob cannot be replayed as a meta record and vice versa.
         let wrapping_key = hkdf_expand_32(token.as_ref(), b"aegis-capability-v1");
-        let ct = aead_encrypt_with_iv(&wrapping_key, &iv, self.root_seed.as_ref(), b"aegis-root-seed-capability-v1")?;
+        let ct = aead_encrypt_with_iv(
+            &wrapping_key,
+            &iv,
+            self.root_seed.as_ref(),
+            b"aegis-root-seed-capability-v1",
+        )?;
         if ct.len() != ROOT_SEED_CT_LEN {
-            return Err(VaultError::Internal("unexpected capability ciphertext length"));
+            return Err(VaultError::Internal(
+                "unexpected capability ciphertext length",
+            ));
         }
 
         let mut blob = Vec::with_capacity(AEAD_NONCE_LEN + ROOT_SEED_CT_LEN);
         blob.extend_from_slice(&iv);
         blob.extend_from_slice(&ct);
 
-        Ok(CapabilityBundle { token: Zeroizing::new(token.to_vec()), blob })
+        Ok(CapabilityBundle {
+            token: Zeroizing::new(token.to_vec()),
+            blob,
+        })
     }
 
     /// Unlock a vault from a capability token + blob without the passphrase.
@@ -334,11 +349,17 @@ impl Vault {
         let pt = aead_decrypt(&wrapping_key, &iv, ct, b"aegis-root-seed-capability-v1")
             .map_err(|_| VaultError::Aead)?;
         if pt.len() != ROOT_SEED_LEN {
-            return Err(VaultError::Internal("unexpected capability plaintext length"));
+            return Err(VaultError::Internal(
+                "unexpected capability plaintext length",
+            ));
         }
         let mut root_seed = Zeroizing::new([0u8; ROOT_SEED_LEN]);
         root_seed.copy_from_slice(&pt);
-        Ok(Vault { root_seed, meta_blob: meta_blob.to_vec(), pages: BTreeMap::new() })
+        Ok(Vault {
+            root_seed,
+            meta_blob: meta_blob.to_vec(),
+            pages: BTreeMap::new(),
+        })
     }
 }
 
@@ -499,8 +520,14 @@ mod tests {
 
         let mut v2 = Vault::unlock(&v.meta_blob(), "pw", None).unwrap();
         v2.page_load("auth", &blob).unwrap();
-        assert_eq!(v2.page_get_bytes("auth", "refresh_token"), Some(b"abc123".to_vec()));
-        assert_eq!(v2.page_get_bytes("auth", "client_id"), Some(b"client-xyz".to_vec()));
+        assert_eq!(
+            v2.page_get_bytes("auth", "refresh_token"),
+            Some(b"abc123".to_vec())
+        );
+        assert_eq!(
+            v2.page_get_bytes("auth", "client_id"),
+            Some(b"client-xyz".to_vec())
+        );
     }
 
     #[test]
@@ -538,14 +565,20 @@ mod tests {
     fn capability_roundtrip_preserves_identity() {
         let v1 = Vault::create_new_impl("pw", None).unwrap();
         let meta = v1.meta_blob();
-        let pk1 = v1.identity_open("hyprstream-rpc-envelope-v1").unwrap().pubkey();
+        let pk1 = v1
+            .identity_open("hyprstream-rpc-envelope-v1")
+            .unwrap()
+            .pubkey();
 
         let bundle = v1.issue_capability_impl().unwrap();
         assert_eq!(bundle.token.len(), 32);
         assert_eq!(bundle.blob.len(), AEAD_NONCE_LEN + ROOT_SEED_CT_LEN);
 
         let v2 = Vault::unlock_with_capability_impl(&bundle.token, &bundle.blob, &meta).unwrap();
-        let pk2 = v2.identity_open("hyprstream-rpc-envelope-v1").unwrap().pubkey();
+        let pk2 = v2
+            .identity_open("hyprstream-rpc-envelope-v1")
+            .unwrap()
+            .pubkey();
         assert_eq!(pk1, pk2);
     }
 

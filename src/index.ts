@@ -508,9 +508,10 @@ export class AegisVault implements VaultClient {
  */
 export const WELL_KNOWN_PAGES = ['hosts', 'auth', 'llm', 'prefs'] as const;
 
-/** Purpose label for the device identity key used in anonymous enrollment. */
-export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 export type WellKnownPage = (typeof WELL_KNOWN_PAGES)[number];
+
+/** Purpose label for the device identity key used in ephemeral device enrollment. */
+export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 
 /**
  * Singleton instance for apps that want one global vault. The default vault

@@ -188,8 +188,14 @@ impl PageHeader {
             .map_err(|_| VaultError::Format("page name not valid UTF-8"))?
             .to_owned();
         let counter = u64::from_le_bytes([
-            buf[name_end], buf[name_end+1], buf[name_end+2], buf[name_end+3],
-            buf[name_end+4], buf[name_end+5], buf[name_end+6], buf[name_end+7],
+            buf[name_end],
+            buf[name_end + 1],
+            buf[name_end + 2],
+            buf[name_end + 3],
+            buf[name_end + 4],
+            buf[name_end + 5],
+            buf[name_end + 6],
+            buf[name_end + 7],
         ]);
         let mut iv = [0u8; AEAD_NONCE_LEN];
         iv.copy_from_slice(&buf[counter_end..iv_end]);
