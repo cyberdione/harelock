@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **API not stable until 1.0.** Minor versions before 1.0 may break API.
 
+## [0.4.0] — 2026-07-02
+
+### Changed — page API strings → bytes (breaking)
+- `pageGet`/`pageSet`/`pageDelete`/`pageEntries` → `pageGetBytes`/`pageSetBytes`/`pageDeleteBytes`/`pageEntriesBytes`; page values are now `Uint8Array` instead of `string`.
+- Internal page state moved from JSON to Cap'n Proto (`schema/page_state.capnp`, compiled via `build.rs`). Page blob format version bumped 1 → 2 with a new AAD domain (`aegis-page-v2\0`). **No v1 reader ships in this release** — v1 page blobs are rejected (pre-release: no known persisted v1 vaults exist; v1 handling is tracked as a follow-up issue).
+- Arbitrary page names are supported; `WELL_KNOWN_PAGES` are only the eagerly-loaded set.
+
+### Added
+- `TypedPage<T>` wrapper + `PageCodec<T>` interface + `JsonCodec<T>()` factory for typed page access.
+- **Session capability unlock**: `issueCapability()` / `unlockWithCapability(token)` (also exposed via the React adapter). On unlock the vault wraps the root seed under `HKDF(random 32-byte token, "aegis-capability-v1")` with AAD `aegis-root-seed-capability-v1`, stores the blob in IDB, and returns the token for the caller to hold (e.g. sessionStorage); `lock()` deletes the blob. Note the threat-model tradeoff: both halves are same-origin readable, so this is an opt-in auto-unlock surface (THREATMODEL.md update tracked as a follow-up issue).
+- `DEVICE_PURPOSE` constant (`cyberdione-device-v1`) for ephemeral device enrollment.
+
+### Changed — identity derivation and signing (breaking for derived keys/signatures)
+- HKDF purpose derivation no longer prefixes `aegis-purpose-key-v1\0`; the raw purpose string is the HKDF info/domain separator.
+- `PurposeIdentity::sign()` signs canonical bytes directly with Ed25519 — the custom SHA-512 prehash construction is removed, matching server-side `verify_strict` over raw envelope bytes.
+- No persisted-at-rest vault data embeds derived pubkeys, so vault blobs are unaffected; only externally-registered pubkeys/signatures from pre-0.4.0 derivation would mismatch (none known).
+
+### Fixed
+- Capability hardening: distinct AAD for capability vs meta blobs, 32-byte token length guard, `Zeroizing` token field.
+- Stale SHA-512 prehash doc + dead `sha2` imports removed from `identity.rs` (remaining stale doc surfaces are tracked as a follow-up issue).
+
 ## [0.3.0] — 2026-04-08
 
 ### Changed — repo layout (breaking for anyone pinned to the old paths)
