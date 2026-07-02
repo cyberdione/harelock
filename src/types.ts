@@ -97,6 +97,10 @@ export interface IdentityHandleClient {
    * (different derived keys). Within a purpose, message-level domain
    * separation is the caller's responsibility: frame or tag the bytes
    * before signing.
+   *
+   * Ed25519 signatures are malleable under non-strict verification; never
+   * use signature bytes as a unique identifier or dedup key — key off the
+   * signed message (and signer pubkey) instead.
    */
   sign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 

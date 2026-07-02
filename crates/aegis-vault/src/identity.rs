@@ -52,8 +52,42 @@ const IDENTITY_HKDF_SALT: &[u8] = b"aegis-identity-hkdf-v1";
 /// Per-algorithm HKDF info prefix for Ed25519 purpose keys.
 const ED25519_INFO_PREFIX: &[u8] = b"ed25519\0";
 
+/// Contract for algorithm-label constants: exactly one NUL, as the final
+/// byte. This — together with the NUL ban on purposes — is what makes
+/// `label || purpose` injective. Every new label (e.g. a future
+/// `b"ml-dsa-65\0"`) must be registered in the compile-time assertion below;
+/// a label with an interior NUL or a missing terminator would silently
+/// break injectivity.
+const fn is_valid_alg_label(label: &[u8]) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let mut nuls = 0;
+    while i < label.len() {
+        if label[i] == 0 {
+            nuls += 1;
+        }
+        i += 1;
+    }
+    nuls == 1 && label[label.len() - 1] == 0
+}
+const _: () = assert!(is_valid_alg_label(ED25519_INFO_PREFIX));
+
 /// Purpose prefix reserved for the vault's internal derivations.
-const RESERVED_PURPOSE_PREFIX: &str = "aegis-";
+/// Matched case-insensitively after stripping leading ASCII whitespace —
+/// the salt (not this check) is the real cross-namespace separation, but
+/// the reservation should not be trivially skirted by `"AEGIS-"` or
+/// `" aegis-"` variants.
+const RESERVED_PURPOSE_PREFIX: &[u8] = b"aegis-";
+
+/// True if `purpose` starts with the reserved prefix, ignoring ASCII case
+/// and leading ASCII whitespace.
+fn is_reserved_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim_start().as_bytes();
+    trimmed.len() >= RESERVED_PURPOSE_PREFIX.len()
+        && trimmed[..RESERVED_PURPOSE_PREFIX.len()].eq_ignore_ascii_case(RESERVED_PURPOSE_PREFIX)
+}
 
 /// A derived per-purpose Ed25519 signing key. Owned, zeroizing on drop.
 pub struct PurposeIdentity {
@@ -81,7 +115,7 @@ impl PurposeIdentity {
                 "purpose must not contain NUL bytes",
             ));
         }
-        if purpose.starts_with(RESERVED_PURPOSE_PREFIX) {
+        if is_reserved_purpose(purpose) {
             return Err(VaultError::InvalidArgument(
                 "the 'aegis-' purpose prefix is reserved for internal use",
             ));
@@ -114,6 +148,12 @@ impl PurposeIdentity {
     /// responsibility (e.g., Cap'n Proto canonical envelope serialization).
     /// This matches the native server verification path which verifies
     /// `Ed25519(pubkey, canonical_bytes)` without prehashing.
+    ///
+    /// Note: Ed25519 signatures are malleable under non-strict verification
+    /// (RFC 8032 `verify` accepts non-canonical encodings that
+    /// `verify_strict` rejects). Consumers must never use signature bytes
+    /// as a unique identifier, dedup key, or hash-table key — key off the
+    /// signed message (and signer pubkey) instead.
     pub fn sign(&self, canonical_bytes: &[u8]) -> [u8; ED25519_SIG_LEN] {
         let sig = self.signing_key.sign(canonical_bytes);
         sig.to_bytes()
@@ -225,6 +265,11 @@ mod tests {
         let seed = [0x11; 32];
         assert!(PurposeIdentity::derive(&seed, "aegis-capability-v1").is_err());
         assert!(PurposeIdentity::derive(&seed, "aegis-anything").is_err());
+        // Case and leading-whitespace variants are also rejected.
+        assert!(PurposeIdentity::derive(&seed, "AEGIS-capability-v1").is_err());
+        assert!(PurposeIdentity::derive(&seed, "Aegis-Anything").is_err());
+        assert!(PurposeIdentity::derive(&seed, " aegis-padded").is_err());
+        assert!(PurposeIdentity::derive(&seed, "\taegis-tabbed").is_err());
         // Non-prefix occurrences are fine.
         assert!(PurposeIdentity::derive(&seed, "not-aegis-thing").is_ok());
     }

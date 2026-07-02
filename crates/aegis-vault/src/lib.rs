@@ -424,6 +424,9 @@ impl IdentityHandle {
     /// pubkey (different derived keys), even for identical canonical bytes.
     /// Within a purpose, message-level domain separation is the caller's
     /// responsibility: frame or tag the bytes before signing.
+    ///
+    /// Ed25519 signatures are malleable under non-strict verification; do
+    /// not use signature bytes as a unique identifier or dedup key.
     #[wasm_bindgen]
     pub fn sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
         self.inner.sign(canonical_bytes).to_vec()
