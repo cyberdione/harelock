@@ -1,6 +1,15 @@
-# Aegis-vault threat model (v0.1)
+# Aegis-vault threat model (v0.4)
 
-This document describes what aegis-vault is designed to protect against, what it explicitly does not, and the trade-offs we accept in v0.1. **Read it before deploying.** A vault library that misrepresents its threat model is worse than no vault at all.
+This document describes what aegis-vault is designed to protect against, what it explicitly does not, and the trade-offs we accept. **Read it before deploying.** A vault library that misrepresents its threat model is worse than no vault at all.
+
+## Who this vault protects
+
+The threat model is calibrated to the vault's two primary consumers, which sit at very different points on the risk spectrum:
+
+- **The Onion Shell** — a wasm Tor stack (arti + Snowflake WebRTC transport) for the Wanix plan9 OS. The vault holds keys whose compromise deanonymizes a user. This is the **high-adversary profile**: assume targeted attackers, device seizure, and forensic disk analysis. Deployments in this profile must take the strictest options this document describes — in particular they must **not** use session capabilities (see below) and should treat the Phase B/D isolation work as a prerequisite for production, not an upgrade.
+- **The hyprstream web GUI** — a browser-local key manager for PQ/T (post-quantum/traditional) keys used against hyprstream services. This is the **key-manager profile**: long-lived signing identities whose value grows over time, which drives the harvest-now-decrypt-later considerations in the post-quantum section below.
+
+When a protection below is conditional, the Onion Shell profile takes the conservative branch.
 
 ## Assumptions
 
@@ -16,6 +25,8 @@ The vault is deployed in a modern browser (Chrome / Firefox / Safari current). W
 ### Passive disk capture
 A device that is later stolen, imaged, or seized: the IndexedDB blobs are AES-256-GCM ciphertext keyed under an Argon2id-derived master key (memory cost m=19 MiB, time cost t=2). An offline brute-force is bottlenecked by Argon2id, which is the entire point of choosing it. Even with a strong adversary GPU farm, weak passphrases will fall first; strong passphrases (24+ random chars) remain infeasible.
 
+**Conditional:** this guarantee holds unconditionally only when no session capability is outstanding. See "Session capabilities" below — an issued capability places a token in sessionStorage, which mainstream browsers persist to disk for session restore, and the paired blob in IDB; a seized device with a restorable session then contains both halves, recoverable offline with no Argon2id cost. Onion Shell-profile deployments must not issue capabilities.
+
 ### Plaintext localStorage extraction
 The legacy attack surface this vault is designed to replace. Refresh tokens, OAuth client IDs, host configurations, and LLM API keys move from `localStorage` (synchronous, indexable, accessible to any same-origin script) to encrypted IDB blobs that are useless without the passphrase. This is the largest single security improvement v0.1 delivers.
 
@@ -23,19 +34,55 @@ The legacy attack surface this vault is designed to replace. Refresh tokens, OAu
 A malicious browser extension with content-script access to the origin can read `localStorage` directly via `window.localStorage`. After migration to aegis-vault, the same extension can only read encrypted IDB blobs — useless without the passphrase. The extension can still observe vault operations *while the user is unlocked* (see "Not protected against") but cannot recover state from before extension installation, and cannot persist stolen state past a page reload.
 
 ### Cross-site scripting that lands in dormant pages
-An XSS payload that fires on a page where the user has not unlocked the vault sees no in-memory state. The vault is locked by default at every page load — there is no "auto-unlock" surface. The XSS is reduced to a denial-of-service.
+An XSS payload that fires on a page where the user has not unlocked the vault sees no in-memory state. The vault is locked by default at every page load, and — **as long as the consumer has not issued a session capability** — there is no "auto-unlock" surface: the XSS is reduced to a denial-of-service.
+
+An outstanding session capability changes this: the XSS can read the token from sessionStorage and the blob from IDB and reconstitute the root seed. The capability feature is strictly opt-in per unlock; consumers choose per deployment whether the reload-convenience is worth re-opening this class. See "Session capabilities" below.
 
 ### Server impersonation by signer pubkey
 With a stable per-purpose Ed25519 identity, the server can audit, rate-limit, and assign capabilities by `signerPubkey`. Today's per-session-random keys defeat all of these. After aegis-vault, the same browser produces the same pubkey across reloads, enabling honest server-side identity binding.
 
-### Cross-protocol signature confusion
-Domain separation: every signature is over `SHA-512(purpose_tag || canonical_bytes)`. A signing oracle for purpose A cannot be coerced into producing valid signatures for purpose B's wire format, even with byte-identical canonical input. Cross-protocol attacks are structurally impossible.
+### Cross-protocol signature confusion (cross-purpose)
+Domain separation lives in **key derivation**, not in the signed message: each purpose derives an independent Ed25519 key via `HKDF-SHA256(salt = "aegis-identity-hkdf-v1", ikm = root_seed, info = "ed25519\0" || purpose)`. Signatures are raw Ed25519 over the caller's canonical bytes (no prehash — matching standard `verify` semantics on the server side). A signing oracle for purpose A cannot produce a signature that verifies under purpose B's pubkey, even with byte-identical input, because the keys are cryptographically independent.
+
+Two boundaries the derivation enforces beyond that:
+- **Identity keys are structurally disjoint from storage keys.** The identity salt is used by nothing else in the vault, so no purpose string — however crafted — can derive a key related to a page/meta/capability key. Purposes containing NUL or beginning with the reserved `aegis-` prefix are additionally rejected at the boundary.
+- **Within a single purpose**, message-level domain separation is the **caller's responsibility**: if two protocols consume signatures under the same purpose, the caller must frame or tag the signed bytes (and should prefer distinct purposes instead). The vault intentionally does not invent a message framing of its own — that produced the non-standard prehash this document previously described, which broke interop with standard Ed25519 verifiers.
 
 ### AEAD tampering
 All ciphertext (root seed, every page) is AES-256-GCM with the page header bound as AAD. Any bit flip in the stored blob — header byte, IV, ciphertext, tag — fails decryption. There is no plaintext recovery path that bypasses authentication.
 
 ### WebAuthn-PRF as a hardware second factor
 When enrolled, the vault requires *both* the passphrase *and* the hardware authenticator's PRF output to derive the meta key. Losing the hardware token (or the passphrase) makes the vault unrecoverable. There is no recovery code in v0.1; this is by design and disclosed in the README.
+
+## Session capabilities (opt-in auto-unlock — read before using)
+
+`issueCapability()` / `unlockWithCapability(token)` (v0.4) let a page re-unlock after reload without re-prompting for the passphrase. Mechanics: on an unlocked vault, the caller requests a capability; the vault generates a fresh 32-byte CSPRNG token, wraps the root seed under `HKDF(token, "aegis-capability-v1")` with AAD `aegis-root-seed-capability-v1`, stores the ciphertext blob in IDB, and returns the token for the caller to hold (typically sessionStorage). `lock()` deletes the blob.
+
+What this **costs**, stated plainly:
+
+- **The "no auto-unlock surface" guarantee no longer holds while a capability is outstanding.** Token (sessionStorage) and blob (IDB) are both same-origin readable; an XSS payload firing on a dormant page recovers the full root seed. "Neither half alone recovers the vault" is true but both halves sit behind one origin boundary.
+- **The passive-disk-capture guarantee is weakened.** Browsers persist sessionStorage to disk for session restore (Chrome's Session Storage leveldb, Firefox's sessionstore). A seized device with a restorable session contains both halves — recoverable offline with no Argon2id cost.
+- Revocation is currently best-effort (`lock()`'s IDB delete is not awaited) and blobs carry no TTL; both are tracked hardening items.
+
+Deployment guidance:
+
+| Profile | Guidance |
+|---|---|
+| Onion Shell / anonymity-critical keys | **Never issue capabilities.** The convenience is not worth a root-seed recovery path; require the passphrase (+PRF) on every load. |
+| Key-manager (hyprstream GUI) | Acceptable per deployment policy for short-lived sessions; prefer WebAuthn-PRF re-unlock where available, keep sessions short, and call `lock()` on sign-out paths. |
+
+The structural mitigation is the Phase D cross-origin iframe: capabilities issued *inside* the vault origin are unreachable from host-page XSS.
+
+## Post-quantum posture (PQ/T hybrid direction)
+
+The vault's at-rest and KDF surfaces are already post-quantum safe: AES-256-GCM, HKDF-SHA256, HMAC-SHA256, and Argon2id are symmetric-strength primitives (Grover-bounded, 256-bit keys). Nothing stored on disk becomes retroactively decryptable by a quantum adversary.
+
+The quantum-exposed surfaces are the asymmetric ones:
+
+- **Per-purpose Ed25519 signing identities.** Signatures made today are forgeable by a future CRQC-holder; long-lived identity bindings (the key-manager profile) are where this matters. Direction: **PQ/T hybrid per-purpose slots** — Ed25519 **and** ML-DSA-65 (FIPS 204) derived independently for the same purpose, dual-signed, with verifier policy deciding enforcement per identity (conservative hybrid: classical floor, PQ enforced where the peer is known-capable — never silent downgrade for an identity that has advertised PQ). The v0.4 derivation is already algorithm-agile for this: the algorithm label is bound into the HKDF info (`"ed25519\0" || purpose` today, `"ml-dsa-65\0" || purpose` for the hybrid slot), so adding ML-DSA changes no existing keys.
+- **The reserved X25519 ECDH slot** (capability export / vault transfer, not yet exposed). When it ships it must ship hybrid from day one: ML-KEM-768 + X25519 KEM combination, never bare X25519 — export blobs are exactly the harvest-now-decrypt-later artifact.
+
+The vault deliberately does **not** copy another project's derivation constants or key-management conventions (it interoperates at the signature/pubkey level, not the derivation level); its PQ mechanisms follow the IETF PQUIP-tracked hybrid guidance rather than any single consumer's scheme.
 
 ## Not protected against
 
@@ -119,16 +166,19 @@ The jump from v0.2 to Phase D is the most valuable single upgrade because it clo
 
 ## Cryptographic parameters
 
-For audit and external review, here are the locked v0.2 parameters:
+For audit and external review, here are the locked v0.4 parameters:
 
 | Primitive | Algorithm | Parameters |
 |---|---|---|
 | KDF | Argon2id (RFC 9106) | m = 19,456 KiB, t = 2, p = 1, output = 32 bytes |
-| Master/page key derivation | HKDF-SHA256 (RFC 5869) | salt = 32-byte zero (extract-then-expand from already-uniform IKM) |
+| Master/page key derivation | HKDF-SHA256 (RFC 5869) | salt = none (extract-then-expand from already-uniform IKM); info = `"aegis-page-key-v1\0" \|\| page_name` etc. |
+| Identity key derivation | HKDF-SHA256 (RFC 5869) | salt = `"aegis-identity-hkdf-v1"`; info = `"ed25519\0" \|\| purpose`; purpose: non-empty, ≤255 bytes, no NUL, `aegis-` prefix reserved |
+| Capability wrap (v0.4) | HKDF-SHA256 → AES-256-GCM | 32-byte CSPRNG token as IKM, info `"aegis-capability-v1"`, AAD `"aegis-root-seed-capability-v1"` |
 | Symmetric AEAD | AES-256-GCM | 96-bit IV (random per write), 128-bit tag |
 | MAC (passphrase × WebAuthn combine) | HMAC-SHA256 | RFC 2104 |
-| Signature | Ed25519 (RFC 8032) | dalek implementation, prehash via SHA-512 |
-| ECDH (reserved, not exposed in v0.1) | X25519 | dalek implementation |
+| Signature | Ed25519 (RFC 8032) | dalek implementation, raw signing over canonical bytes (no prehash) |
+| Signature (planned hybrid slot) | ML-DSA-65 (FIPS 204) + Ed25519 dual-sign | derives under `"ml-dsa-65\0" \|\| purpose`; not in v0.4 |
+| ECDH (reserved, not exposed) | X25519 — must ship hybrid with ML-KEM-768 (FIPS 203) | dalek implementation |
 | RNG | `crypto.getRandomValues` via `getrandom` crate | platform browser RNG |
 
 KDF parameters are deliberately tuned to take ~500ms-1s on a midrange laptop in browser WASM, matching the Onion Shell vault tuning. Faster parameters reduce per-guess cost; slower parameters annoy users. v0.2 may make this user-configurable at create time.
