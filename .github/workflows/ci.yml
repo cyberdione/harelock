@@ -13,6 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # build.rs compiles schema/page_state.capnp via capnpc, which shells
+      # out to the capnp binary (page storage moved to Cap'n Proto in v0.4.0).
+      - name: Install capnproto
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
