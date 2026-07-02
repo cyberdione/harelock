@@ -26,6 +26,7 @@
 
 import initWasm, {
   Vault as WasmVault,
+  CapabilityBundle as WasmCapabilityBundle,
   IdentityHandle as WasmIdentityHandle,
 } from '../pkg/aegis_vault.js';
 
@@ -43,6 +44,9 @@ export type {
   IdentityHandleClient,
 } from './types.js';
 
+export { TypedPage, JsonCodec } from './typed-page.js';
+export type { PageCodec } from './typed-page.js';
+
 // ────────────────────────────────────────────────────────────────────────────
 // IDB layer
 // ────────────────────────────────────────────────────────────────────────────
@@ -50,6 +54,7 @@ export type {
 const VAULT_DB = 'aegis-vault';
 const VAULT_STORE = 'vault';
 const META_KEY = 'meta-v1';
+const CAPABILITY_KEY = 'capability-v1';
 const PAGE_KEY_PREFIX = 'page:';
 
 let _db: IDBDatabase | null = null;
@@ -100,6 +105,34 @@ async function idbPut(key: string, blob: Uint8Array): Promise<void> {
   });
 }
 
+async function idbGetAllPages(): Promise<Map<string, Uint8Array>> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(VAULT_STORE, 'readonly');
+    const req = tx.objectStore(VAULT_STORE).getAll();
+    req.onsuccess = () => {
+      const result = new Map<string, Uint8Array>();
+      for (const r of (req.result as IdbRecord[])) {
+        if (r.key.startsWith(PAGE_KEY_PREFIX)) {
+          result.set(r.key.slice(PAGE_KEY_PREFIX.length), r.blob);
+        }
+      }
+      resolve(result);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbDelete(key: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(VAULT_STORE, 'readwrite');
+    tx.objectStore(VAULT_STORE).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 async function idbClear(): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -120,11 +153,15 @@ let _wasmReady: Promise<void> | null = null;
  * Initialize the wasm module. Idempotent — safe to call multiple times.
  * Consumers normally don't call this directly; `AegisVault.exists()` /
  * `unlock` / `create` / `startEphemeral` will trigger init on first use.
+ *
+ * @param wasmUrl Optional explicit URL for the `.wasm` binary. Pass this
+ *   when the module is loaded as a bundled IIFE (where `import.meta.url`
+ *   is unavailable) so wasm-bindgen can fetch the binary from the right path.
  */
-export function loadVaultWasm(): Promise<void> {
+export function loadVaultWasm(wasmUrl?: string | URL): Promise<void> {
   if (_wasmReady) return _wasmReady;
   _wasmReady = (async () => {
-    await initWasm();
+    await initWasm(wasmUrl);
   })();
   return _wasmReady;
 }
@@ -279,6 +316,44 @@ export class AegisVault implements VaultClient {
     this.setState({ locked: false, persistent: true });
   }
 
+  async unlockWithCapability(token: Uint8Array): Promise<void> {
+    await loadVaultWasm();
+    if (this.inner) {
+      throw new Error('Vault is already unlocked; call lock() first');
+    }
+    const meta = await idbGet(META_KEY);
+    if (!meta) {
+      throw new Error('No vault exists');
+    }
+    const blob = await idbGet(CAPABILITY_KEY);
+    if (!blob) {
+      throw new Error('No capability token stored');
+    }
+    const v = WasmVault.unlockWithCapability(token, blob, meta);
+    this.inner = v;
+    const pages = await idbGetAllPages();
+    for (const [name, pageBlob] of pages) {
+      try {
+        v.pageLoad(name, pageBlob);
+      } catch (_e) {
+        // corrupted page blob — skip
+      }
+    }
+    this.setState({ locked: false, persistent: true });
+  }
+
+  async issueCapability(): Promise<Uint8Array> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    const bundle: WasmCapabilityBundle = this.inner.issueCapability();
+    const token = new Uint8Array(bundle.token);
+    const blob = new Uint8Array(bundle.blob);
+    bundle.free();
+    await idbPut(CAPABILITY_KEY, blob);
+    return token;
+  }
+
   /**
    * Unlock an existing persistent vault from its IDB-stored meta blob.
    * Throws if no vault exists, if the passphrase is wrong, or if WebAuthn
@@ -295,16 +370,15 @@ export class AegisVault implements VaultClient {
     }
     const v = WasmVault.unlock(meta, passphrase, prfOutput ?? null);
     this.inner = v;
-    // Pre-load all well-known pages. Missing pages are skipped silently.
-    for (const name of WELL_KNOWN_PAGES) {
-      const blob = await idbGet(PAGE_KEY_PREFIX + name);
-      if (blob) {
-        try {
-          v.pageLoad(name, blob);
-        } catch (_e) {
-          // A corrupted page blob shouldn't block unlocking the rest of the
-          // vault. Consumer-installable error hook is a v0.3 concern.
-        }
+    // Load all pages found in IDB — not just well-known ones. This supports
+    // arbitrary page names (e.g. 'keys', 'cache') added by consumers.
+    // Corrupted blobs are skipped silently so one bad page can't block unlock.
+    const pages = await idbGetAllPages();
+    for (const [name, blob] of pages) {
+      try {
+        v.pageLoad(name, blob);
+      } catch (_e) {
+        // corrupted page blob — skip
       }
     }
     this.setState({ locked: false, persistent: true });
@@ -343,6 +417,7 @@ export class AegisVault implements VaultClient {
       this.inner.lock();
       this.inner = null;
     }
+    idbDelete(CAPABILITY_KEY).catch(() => {});
     this.setState({ locked: true, persistent: false });
   }
 
@@ -367,29 +442,21 @@ export class AegisVault implements VaultClient {
    * pages. Async per the forward-compat contract; in-process resolution is
    * one microtask.
    */
-  async pageGet(name: string, key: string): Promise<string | null> {
+  async pageGetBytes(name: string, key: string): Promise<Uint8Array | null> {
     if (!this.inner) return null;
-    return this.inner.pageGet(name, key) ?? null;
+    return this.inner.pageGetBytes(name, key) ?? null;
   }
 
-  /**
-   * Return all entries in a page as a plain object. Empty object for absent
-   * or unloaded pages. Async per the forward-compat contract.
-   */
-  async pageEntries(name: string): Promise<Record<string, string>> {
+  async pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>> {
     if (!this.inner) return {};
-    return (this.inner.pageEntries(name) as Record<string, string>) ?? {};
+    return (this.inner.pageEntriesBytes(name) as Record<string, Uint8Array>) ?? {};
   }
 
-  /**
-   * Set a key in a page. Encrypts the page state and persists to IDB if the
-   * vault is persistent; otherwise just updates in-memory state.
-   */
-  async pageSet(name: string, key: string, value: string): Promise<void> {
+  async pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    this.inner.pageSet(name, key, value);
+    this.inner.pageSetBytes(name, key, value);
     if (this._state.persistent) {
       const blob = this.inner.pageEncrypt(name);
       await idbPut(PAGE_KEY_PREFIX + name, blob);
@@ -397,11 +464,11 @@ export class AegisVault implements VaultClient {
     }
   }
 
-  async pageDelete(name: string, key: string): Promise<void> {
+  async pageDeleteBytes(name: string, key: string): Promise<void> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    this.inner.pageDelete(name, key);
+    this.inner.pageDeleteBytes(name, key);
     if (this._state.persistent) {
       const blob = this.inner.pageEncrypt(name);
       await idbPut(PAGE_KEY_PREFIX + name, blob);
@@ -434,15 +501,17 @@ export class AegisVault implements VaultClient {
 
 /**
  * Pages this vault pre-loads automatically on unlock. Consumers can store
- * data in any page name that the Rust crate recognizes, but only the names
- * listed here are lazy-loaded into memory at unlock time. Pages not in this
- * list must be loaded explicitly by the caller if needed.
- *
- * Page names map to numeric `PageId` values inside the Rust crate; both
- * sides must agree.
+ * data in any page name the Rust crate accepts (non-empty, ≤255 UTF-8 bytes).
+ * Only the names listed here are eagerly loaded into memory at unlock time;
+ * all other page names are valid but start empty until explicitly loaded via
+ * `pageLoad` (or implicitly created on first `pageSet`).
  */
 export const WELL_KNOWN_PAGES = ['hosts', 'auth', 'llm', 'prefs'] as const;
+
 export type WellKnownPage = (typeof WELL_KNOWN_PAGES)[number];
+
+/** Purpose label for the device identity key used in ephemeral device enrollment. */
+export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 
 /**
  * Singleton instance for apps that want one global vault. The default vault

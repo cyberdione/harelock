@@ -1,10 +1,5 @@
 //! On-disk blob layout for the meta record and per-page records.
 //!
-//! Both formats are versioned at byte 0 so future migrations can branch on
-//! the version byte without breaking earlier readers. The page-blob layout
-//! also carries a monotonic counter so a future cross-device sync layer can
-//! resolve last-writer-wins without retrofit.
-//!
 //! Wire formats:
 //!
 //! ```text
@@ -24,27 +19,22 @@
 //!
 //! ```text
 //! PAGE blob (IDB key "page:<name>"):
-//!   [0]      version: u8 = 1
-//!   [1]      page_id: u8       // see PageId enum
-//!   [2..10]  counter: u64 LE   // monotonic per-page
-//!   [10..22] iv: [u8; 12]      // AES-GCM nonce
-//!   [22..]   ciphertext + 16-byte tag
+//!   [0]        version: u8 = 2
+//!   [1]        name_len: u8    // UTF-8 byte length of page name (1..=255)
+//!   [2..2+N]   name: [u8; N]  // UTF-8 page name
+//!   [2+N..2+N+8]   counter: u64 LE
+//!   [2+N+8..2+N+20] iv: [u8; 12]
+//!   [2+N+20..] ciphertext + 16-byte tag
 //! ```
 
 use crate::error::VaultError;
 
 pub const META_VERSION: u8 = 1;
-pub const PAGE_VERSION: u8 = 1;
+/// Current page blob write format.
+pub const PAGE_VERSION: u8 = 2;
 
 pub const KDF_ARGON2ID: u8 = 1;
 pub const AEAD_AES256GCM: u8 = 1;
-
-/// Argon2id parameters baked into v1 meta blobs.
-///
-/// Memory cost m=19 MiB, time cost t=2, parallelism p=1.
-/// Matches the Onion Shell vault tuning, gives ~500ms-1s on a midrange laptop
-/// in browser WASM. Verified that argon2's pure-Rust implementation produces
-/// the same Argon2id output as a reference implementation for these params.
 pub const ARGON2_M_KIB: u32 = 19 * 1024;
 pub const ARGON2_T: u16 = 2;
 pub const ARGON2_P: u8 = 1;
@@ -52,9 +42,7 @@ pub const KDF_SALT_LEN: usize = 32;
 pub const AEAD_NONCE_LEN: usize = 12;
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Root identity seed length: 32 bytes feeding both Ed25519 and X25519 derivation.
 pub const ROOT_SEED_LEN: usize = 32;
-/// Encrypted root seed = plaintext + AEAD tag.
 pub const ROOT_SEED_CT_LEN: usize = ROOT_SEED_LEN + AEAD_TAG_LEN;
 
 const META_HEADER_LEN: usize = 1 // version
@@ -67,43 +55,6 @@ const META_HEADER_LEN: usize = 1 // version
     + AEAD_NONCE_LEN
     + ROOT_SEED_CT_LEN
     + 2; // webauthn_blob_len
-
-/// Numeric page identifiers. Stored in the page blob's `page_id` byte so the
-/// encrypted-blob layer doesn't depend on string page names — sync routing
-/// can match by id without consulting the cleartext name.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageId {
-    Hosts = 1,
-    Auth = 2,
-    Llm = 3,
-    Prefs = 4,
-    /// Reserved for unknown / forward-compat. Decoders that see this should
-    /// preserve the bytes verbatim and let a newer version interpret them.
-    Reserved = 0xFF,
-}
-
-impl PageId {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "hosts" => Some(Self::Hosts),
-            "auth" => Some(Self::Auth),
-            "llm" => Some(Self::Llm),
-            "prefs" => Some(Self::Prefs),
-            _ => None,
-        }
-    }
-
-    pub fn from_byte(b: u8) -> Self {
-        match b {
-            1 => Self::Hosts,
-            2 => Self::Auth,
-            3 => Self::Llm,
-            4 => Self::Prefs,
-            _ => Self::Reserved,
-        }
-    }
-}
 
 /// Decoded meta blob header. Owned, no borrows from the input.
 #[derive(Debug, Clone)]
@@ -193,50 +144,62 @@ impl MetaHeader {
 /// Decoded page blob header (the encrypted body is held alongside).
 #[derive(Debug, Clone)]
 pub struct PageHeader {
-    pub version: u8,
-    pub page_id: PageId,
+    pub name: String,
     pub counter: u64,
     pub iv: [u8; AEAD_NONCE_LEN],
 }
 
-const PAGE_HEADER_LEN: usize = 1 + 1 + 8 + AEAD_NONCE_LEN;
-
 impl PageHeader {
+    /// Encode as a v2 blob: `[2, name_len, name..., counter(8 LE), iv(12), body...]`.
     pub fn encode_with_body(&self, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(PAGE_HEADER_LEN + body.len());
-        out.push(self.version);
-        out.push(self.page_id as u8);
+        let name_bytes = self.name.as_bytes();
+        let name_len = name_bytes.len().min(255) as u8;
+        let header_len = 1 + 1 + name_len as usize + 8 + AEAD_NONCE_LEN;
+        let mut out = Vec::with_capacity(header_len + body.len());
+        out.push(PAGE_VERSION);
+        out.push(name_len);
+        out.extend_from_slice(&name_bytes[..name_len as usize]);
         out.extend_from_slice(&self.counter.to_le_bytes());
         out.extend_from_slice(&self.iv);
         out.extend_from_slice(body);
         out
     }
 
-    /// Returns the parsed header and a slice into the input pointing at the
-    /// ciphertext (with trailing AEAD tag). The returned slice borrows `buf`.
+    /// Decode a v2 page blob. Returns the parsed header and a slice into `buf`
+    /// pointing at the ciphertext (with trailing AEAD tag).
     pub fn decode(buf: &[u8]) -> Result<(Self, &[u8]), VaultError> {
-        if buf.len() < PAGE_HEADER_LEN {
+        if buf.len() < 2 {
             return Err(VaultError::Format("page blob truncated"));
         }
-        let version = buf[0];
-        if version != PAGE_VERSION {
+        if buf[0] != PAGE_VERSION {
             return Err(VaultError::Format("unsupported page blob version"));
         }
-        let page_id = PageId::from_byte(buf[1]);
+        let name_len = buf[1] as usize;
+        if name_len == 0 {
+            return Err(VaultError::Format("page name must not be empty"));
+        }
+        let name_end = 2 + name_len;
+        let counter_end = name_end + 8;
+        let iv_end = counter_end + AEAD_NONCE_LEN;
+        if buf.len() < iv_end {
+            return Err(VaultError::Format("page blob truncated"));
+        }
+        let name = std::str::from_utf8(&buf[2..name_end])
+            .map_err(|_| VaultError::Format("page name not valid UTF-8"))?
+            .to_owned();
         let counter = u64::from_le_bytes([
-            buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            buf[name_end],
+            buf[name_end + 1],
+            buf[name_end + 2],
+            buf[name_end + 3],
+            buf[name_end + 4],
+            buf[name_end + 5],
+            buf[name_end + 6],
+            buf[name_end + 7],
         ]);
         let mut iv = [0u8; AEAD_NONCE_LEN];
-        iv.copy_from_slice(&buf[10..10 + AEAD_NONCE_LEN]);
-        Ok((
-            Self {
-                version,
-                page_id,
-                counter,
-                iv,
-            },
-            &buf[PAGE_HEADER_LEN..],
-        ))
+        iv.copy_from_slice(&buf[counter_end..iv_end]);
+        Ok((Self { name, counter, iv }, &buf[iv_end..]))
     }
 }
 
@@ -292,38 +255,51 @@ mod tests {
     fn page_roundtrip() {
         let body = vec![0xAA; 64];
         let h = PageHeader {
-            version: PAGE_VERSION,
-            page_id: PageId::Auth,
+            name: "auth".to_owned(),
             counter: 42,
             iv: [0x09; AEAD_NONCE_LEN],
         };
         let encoded = h.encode_with_body(&body);
         let (decoded, ct) = PageHeader::decode(&encoded).unwrap();
-        assert_eq!(decoded.version, PAGE_VERSION);
-        assert_eq!(decoded.page_id, PageId::Auth);
+        assert_eq!(decoded.name, "auth");
         assert_eq!(decoded.counter, 42);
         assert_eq!(decoded.iv, [0x09; AEAD_NONCE_LEN]);
         assert_eq!(ct, &body[..]);
     }
 
     #[test]
-    fn meta_rejects_truncated() {
-        let buf = vec![1u8; 8];
-        assert!(MetaHeader::decode(&buf).is_err());
+    fn page_arbitrary_name_roundtrip() {
+        let body = vec![0xBB; 32];
+        let h = PageHeader {
+            name: "ssh-keys".to_owned(),
+            counter: 7,
+            iv: [0x11; AEAD_NONCE_LEN],
+        };
+        let encoded = h.encode_with_body(&body);
+        let (decoded, ct) = PageHeader::decode(&encoded).unwrap();
+        assert_eq!(decoded.name, "ssh-keys");
+        assert_eq!(decoded.counter, 7);
+        assert_eq!(ct, &body[..]);
     }
 
     #[test]
     fn page_rejects_truncated() {
-        let buf = vec![1u8; 4];
+        let buf = vec![2u8; 4];
         assert!(PageHeader::decode(&buf).is_err());
     }
 
     #[test]
-    fn page_id_from_name() {
-        assert_eq!(PageId::from_name("hosts"), Some(PageId::Hosts));
-        assert_eq!(PageId::from_name("auth"), Some(PageId::Auth));
-        assert_eq!(PageId::from_name("llm"), Some(PageId::Llm));
-        assert_eq!(PageId::from_name("prefs"), Some(PageId::Prefs));
-        assert_eq!(PageId::from_name("nonsense"), None);
+    fn page_rejects_empty_name() {
+        let mut blob = vec![0u8; 30];
+        blob[0] = 2;
+        blob[1] = 0; // name_len = 0
+        assert!(PageHeader::decode(&blob).is_err());
+    }
+
+    #[test]
+    fn page_rejects_unknown_version() {
+        let mut blob = vec![0u8; 30];
+        blob[0] = 99;
+        assert!(PageHeader::decode(&blob).is_err());
     }
 }

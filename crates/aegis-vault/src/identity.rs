@@ -5,29 +5,89 @@
 //! cryptographically independent keys with no observable relationship even
 //! if a single per-purpose private key is later compromised.
 //!
-//! Signing is **always domain-separated**: the bytes-to-be-signed are
-//! transformed into `Ed25519ph` over `SHA-512(purpose_tag || canonical_bytes)`
-//! where `purpose_tag = b"aegis-purpose-v1\0" || varint(purpose.len()) || purpose`.
-//! This makes cross-protocol attacks (one purpose's signing oracle producing
-//! valid signatures for another purpose's protocol) structurally impossible.
+//! HKDF derivation (vault-independent, algorithm-agile):
+//! `HKDF-SHA256(salt = "aegis-identity-hkdf-v1", ikm = root_seed,
+//! info = "ed25519\0" || purpose)`.
+//!
+//! - The **salt** domain-separates identity keys at the HKDF-Extract stage,
+//!   so they are structurally disjoint from every other derivation off the
+//!   root seed (page keys, meta, capability wraps) and from any other
+//!   application that ever touches the same seed material. It is an
+//!   aegis-vault-owned string on purpose: the vault does not import another
+//!   project's derivation constants, and consumers must treat vault pubkeys
+//!   as opaque rather than re-deriving them.
+//! - The **algorithm label** in the info binds the signature algorithm into
+//!   the derivation, keeping the scheme algorithm-agile: a future ML-DSA-65
+//!   hybrid slot derives under `"ml-dsa-65\0" || purpose` and is
+//!   cryptographically independent of the Ed25519 key for the same purpose.
+//! - Purposes are validated at the boundary: non-empty, ≤255 bytes, no NUL
+//!   bytes, and the `aegis-` prefix is reserved for internal derivations.
+//!
+//! Signing uses raw Ed25519 over the caller-supplied canonical bytes.
+//! Cross-protocol protection comes from the per-purpose key derivation:
+//! a signature made under purpose A cannot verify under purpose B's pubkey.
+//! Within a purpose, message-level domain separation is the caller's
+//! responsibility (frame or tag the bytes you sign).
 
-use crate::crypto::hkdf_expand_32;
+use crate::crypto::hkdf_salted_expand_32;
 use crate::error::VaultError;
 #[cfg(test)]
 use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// Length of the Ed25519 public key.
 pub const ED25519_PK_LEN: usize = 32;
 /// Length of an Ed25519 signature.
 pub const ED25519_SIG_LEN: usize = 64;
 
-/// HKDF info tag prefix used to derive a per-purpose key from the root seed.
-const PURPOSE_HKDF_TAG: &str = "aegis-purpose-key-v1\0";
-/// Domain-separation prefix prepended to canonical bytes before signing.
-const PURPOSE_DOMAIN_TAG: &[u8] = b"aegis-purpose-v1\0";
+/// HKDF-Extract salt for identity derivation, owned by aegis-vault.
+///
+/// Restores the original-design domain separation removed in 1f9081c
+/// (which chased a cross-backend pubkey-interop goal that was mooted a day
+/// later when hyprstream added its own, different salt as a security fix).
+/// Identity keys extract under this salt; nothing else in the vault does.
+const IDENTITY_HKDF_SALT: &[u8] = b"aegis-identity-hkdf-v1";
+
+/// Per-algorithm HKDF info prefix for Ed25519 purpose keys.
+const ED25519_INFO_PREFIX: &[u8] = b"ed25519\0";
+
+/// Contract for algorithm-label constants: exactly one NUL, as the final
+/// byte. This — together with the NUL ban on purposes — is what makes
+/// `label || purpose` injective. Every new label (e.g. a future
+/// `b"ml-dsa-65\0"`) must be registered in the compile-time assertion below;
+/// a label with an interior NUL or a missing terminator would silently
+/// break injectivity.
+const fn is_valid_alg_label(label: &[u8]) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    let mut nuls = 0;
+    while i < label.len() {
+        if label[i] == 0 {
+            nuls += 1;
+        }
+        i += 1;
+    }
+    nuls == 1 && label[label.len() - 1] == 0
+}
+const _: () = assert!(is_valid_alg_label(ED25519_INFO_PREFIX));
+
+/// Purpose prefix reserved for the vault's internal derivations.
+/// Matched case-insensitively after stripping leading ASCII whitespace —
+/// the salt (not this check) is the real cross-namespace separation, but
+/// the reservation should not be trivially skirted by `"AEGIS-"` or
+/// `" aegis-"` variants.
+const RESERVED_PURPOSE_PREFIX: &[u8] = b"aegis-";
+
+/// True if `purpose` starts with the reserved prefix, ignoring ASCII case
+/// and leading ASCII whitespace.
+fn is_reserved_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim_start().as_bytes();
+    trimmed.len() >= RESERVED_PURPOSE_PREFIX.len()
+        && trimmed[..RESERVED_PURPOSE_PREFIX.len()].eq_ignore_ascii_case(RESERVED_PURPOSE_PREFIX)
+}
 
 /// A derived per-purpose Ed25519 signing key. Owned, zeroizing on drop.
 pub struct PurposeIdentity {
@@ -47,15 +107,26 @@ impl PurposeIdentity {
                 "purpose must be at most 255 bytes",
             ));
         }
-        // info = "aegis-purpose-key-v1\0" || purpose_bytes
-        // We don't varint-prefix here because PURPOSE_HKDF_TAG ends in NUL,
-        // so concatenation is unambiguous and the purpose is the only data
-        // after the tag.
-        let mut info = Vec::with_capacity(PURPOSE_HKDF_TAG.len() + purpose.len());
-        info.extend_from_slice(PURPOSE_HKDF_TAG.as_bytes());
+        // Boundary hardening (defense-in-depth on top of the salt): NUL is
+        // the internal info-field separator, and `aegis-` purposes are
+        // reserved so a caller can never alias an internal derivation label.
+        if purpose.contains('\0') {
+            return Err(VaultError::InvalidArgument(
+                "purpose must not contain NUL bytes",
+            ));
+        }
+        if is_reserved_purpose(purpose) {
+            return Err(VaultError::InvalidArgument(
+                "the 'aegis-' purpose prefix is reserved for internal use",
+            ));
+        }
+        // info = algorithm label || purpose. The trailing NUL on the label
+        // plus the NUL ban above make the encoding injective.
+        let mut info = Vec::with_capacity(ED25519_INFO_PREFIX.len() + purpose.len());
+        info.extend_from_slice(ED25519_INFO_PREFIX);
         info.extend_from_slice(purpose.as_bytes());
-
-        let derived = hkdf_expand_32(root_seed, &info);
+        let derived = hkdf_salted_expand_32(IDENTITY_HKDF_SALT, root_seed, &info);
+        info.zeroize();
         // ed25519-dalek SigningKey takes a 32-byte seed. Auto-deref turns
         // &Zeroizing<[u8; 32]> into &[u8; 32].
         let signing_key = SigningKey::from_bytes(&derived);
@@ -71,17 +142,20 @@ impl PurposeIdentity {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    /// Sign canonical bytes under domain separation.
+    /// Sign canonical bytes with the derived Ed25519 key.
     ///
-    /// The signature is over `SHA-512(purpose_tag || canonical_bytes)` using
-    /// the Ed25519ph (prehash) construction. Verifiers MUST replicate the
-    /// same prehash; the public verification helper `verify_purpose` does so.
+    /// Signs `canonical_bytes` directly — domain separation is the caller's
+    /// responsibility (e.g., Cap'n Proto canonical envelope serialization).
+    /// This matches the native server verification path which verifies
+    /// `Ed25519(pubkey, canonical_bytes)` without prehashing.
+    ///
+    /// Note: Ed25519 signatures are malleable under non-strict verification
+    /// (RFC 8032 `verify` accepts non-canonical encodings that
+    /// `verify_strict` rejects). Consumers must never use signature bytes
+    /// as a unique identifier, dedup key, or hash-table key — key off the
+    /// signed message (and signer pubkey) instead.
     pub fn sign(&self, canonical_bytes: &[u8]) -> [u8; ED25519_SIG_LEN] {
-        let prehash = build_prehash(&self.purpose, canonical_bytes);
-        // Ed25519ph context can be empty since the purpose is already in the
-        // prehash. We use plain `sign(...)` over the prehash digest output —
-        // simpler and unambiguous, since the prehash already binds the purpose.
-        let sig = self.signing_key.sign(&prehash);
+        let sig = self.signing_key.sign(canonical_bytes);
         sig.to_bytes()
     }
 }
@@ -96,28 +170,12 @@ impl Drop for PurposeIdentity {
     }
 }
 
-/// Build the SHA-512 prehash that gets signed.
-/// Layout: SHA-512( "aegis-purpose-v1\0" || (purpose.len() as u8) || purpose || canonical_bytes )
-fn build_prehash(purpose: &str, canonical_bytes: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut hasher = Sha512::new();
-    hasher.update(PURPOSE_DOMAIN_TAG);
-    // 1-byte length prefix; we already enforced purpose.len() <= 255 in derive().
-    hasher.update([purpose.len() as u8]);
-    hasher.update(purpose.as_bytes());
-    hasher.update(canonical_bytes);
-    let digest = hasher.finalize();
-    let mut out = Zeroizing::new(Vec::with_capacity(64));
-    out.extend_from_slice(&digest);
-    out
-}
-
-/// Verify a signature produced by `PurposeIdentity::sign`. Provided as a
-/// helper for tests; consumers normally verify on the server using the same
-/// prehash construction independently.
+/// Verify a signature produced by `PurposeIdentity::sign`.
+/// Signs raw canonical_bytes with Ed25519 — no prehash.
 #[cfg(test)]
 pub fn verify_purpose(
     pubkey: &[u8; ED25519_PK_LEN],
-    purpose: &str,
+    _purpose: &str,
     canonical_bytes: &[u8],
     signature: &[u8; ED25519_SIG_LEN],
 ) -> bool {
@@ -125,9 +183,8 @@ pub fn verify_purpose(
     let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
-    let prehash = build_prehash(purpose, canonical_bytes);
     let sig = Signature::from_bytes(signature);
-    vk.verify(&prehash, &sig).is_ok()
+    vk.verify(canonical_bytes, &sig).is_ok()
 }
 
 #[cfg(test)]
@@ -173,11 +230,12 @@ mod tests {
     fn cross_purpose_signature_does_not_verify() {
         let seed = [0x99; 32];
         let id_a = PurposeIdentity::derive(&seed, "purpose-a").unwrap();
+        let id_b = PurposeIdentity::derive(&seed, "purpose-b").unwrap();
         let msg = b"identical bytes";
         let sig_a = id_a.sign(msg);
-        // Even though purpose-a's pubkey is unchanged, its signature over
-        // identical bytes does NOT verify under a "purpose-b" prehash.
-        assert!(!verify_purpose(&id_a.pubkey(), "purpose-b", msg, &sig_a));
+        // Cross-purpose protection: purpose-a's signature does NOT verify
+        // under purpose-b's pubkey because HKDF derives different keys.
+        assert!(!verify_purpose(&id_b.pubkey(), "purpose-b", msg, &sig_a));
     }
 
     #[test]
@@ -191,5 +249,60 @@ mod tests {
         let seed = [0x11; 32];
         let long = "x".repeat(256);
         assert!(PurposeIdentity::derive(&seed, &long).is_err());
+    }
+
+    #[test]
+    fn nul_purpose_rejected() {
+        let seed = [0x11; 32];
+        // A NUL could otherwise alias internal info-field separators,
+        // e.g. the page-key derivation label "aegis-page-key-v1\0<name>".
+        assert!(PurposeIdentity::derive(&seed, "aegis-page-key-v1\0auth").is_err());
+        assert!(PurposeIdentity::derive(&seed, "p\0q").is_err());
+    }
+
+    #[test]
+    fn reserved_aegis_purpose_rejected() {
+        let seed = [0x11; 32];
+        assert!(PurposeIdentity::derive(&seed, "aegis-capability-v1").is_err());
+        assert!(PurposeIdentity::derive(&seed, "aegis-anything").is_err());
+        // Case and leading-whitespace variants are also rejected.
+        assert!(PurposeIdentity::derive(&seed, "AEGIS-capability-v1").is_err());
+        assert!(PurposeIdentity::derive(&seed, "Aegis-Anything").is_err());
+        assert!(PurposeIdentity::derive(&seed, " aegis-padded").is_err());
+        assert!(PurposeIdentity::derive(&seed, "\taegis-tabbed").is_err());
+        // Non-prefix occurrences are fine.
+        assert!(PurposeIdentity::derive(&seed, "not-aegis-thing").is_ok());
+    }
+
+    #[test]
+    fn identity_derivation_disjoint_from_unsalted_namespace() {
+        use crate::crypto::{hkdf_expand_32, hkdf_salted_expand_32};
+        let seed = [0x11; 32];
+        // Even for byte-identical info, the salted identity extract must
+        // produce different output than the unsalted namespace used by page
+        // keys / meta / capability — the collision removed by 1f9081c and
+        // restored here cannot recur regardless of boundary validation.
+        let info = b"aegis-page-key-v1\0auth";
+        let salted = hkdf_salted_expand_32(super::IDENTITY_HKDF_SALT, &seed, info);
+        let unsalted = hkdf_expand_32(&seed, info);
+        assert_ne!(*salted, *unsalted);
+    }
+
+    #[test]
+    fn algorithm_label_bound_into_derivation() {
+        use crate::crypto::hkdf_salted_expand_32;
+        let seed = [0x11; 32];
+        // The same purpose under a different algorithm label must yield an
+        // independent key (hybrid ML-DSA slots derive under their own label).
+        let ed = PurposeIdentity::derive(&seed, "some-purpose-v1").unwrap();
+        let other = hkdf_salted_expand_32(
+            super::IDENTITY_HKDF_SALT,
+            &seed,
+            b"ml-dsa-65\0some-purpose-v1",
+        );
+        assert_ne!(
+            ed.pubkey(),
+            SigningKey::from_bytes(&other).verifying_key().to_bytes()
+        );
     }
 }

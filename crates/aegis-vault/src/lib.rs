@@ -16,13 +16,21 @@ mod format;
 mod identity;
 mod page;
 
+// capnpc-generated code; exempt from the workspace panic-prevention lints
+// (the generated setters use unwrap() internally).
+#[allow(clippy::unwrap_used, clippy::expect_used, warnings)]
+pub mod page_state_capnp {
+    include!(concat!(env!("OUT_DIR"), "/page_state_capnp.rs"));
+}
+
 use crate::crypto::{
-    argon2id_derive, decrypt_root_seed, encrypt_root_seed, hkdf_expand_32, hmac_sha256,
+    aead_decrypt, aead_encrypt_with_iv, argon2id_derive, decrypt_root_seed, encrypt_root_seed,
+    hkdf_expand_32, hmac_sha256,
 };
 use crate::error::VaultError;
 use crate::format::{
     MetaHeader, AEAD_AES256GCM, AEAD_NONCE_LEN, ARGON2_M_KIB, ARGON2_P, ARGON2_T, KDF_ARGON2ID,
-    KDF_SALT_LEN, META_VERSION, ROOT_SEED_LEN,
+    KDF_SALT_LEN, META_VERSION, ROOT_SEED_CT_LEN, ROOT_SEED_LEN,
 };
 use crate::identity::PurposeIdentity;
 use crate::page::{decrypt_page, encrypt_page, PageState};
@@ -188,7 +196,6 @@ impl Vault {
     // ── Pages ───────────────────────────────────────────────────────────────
 
     /// Decrypt a page from its IDB blob and load it into memory.
-    /// Subsequent `pageGet`/`pageSet` calls operate on the loaded state.
     #[wasm_bindgen(js_name = pageLoad)]
     pub fn page_load(&mut self, name: &str, ciphertext: &[u8]) -> Result<(), JsError> {
         let state = decrypt_page(name, ciphertext, &self.root_seed)?;
@@ -196,44 +203,46 @@ impl Vault {
         Ok(())
     }
 
-    /// Look up a key in a page. Returns `null` for absent keys or unloaded
-    /// pages. (To distinguish "page not loaded" from "key not in page", call
-    /// `pageEntries(name)` first.)
-    #[wasm_bindgen(js_name = pageGet)]
-    pub fn page_get(&self, name: &str, key: &str) -> Option<String> {
-        self.pages.get(name).and_then(|p| p.get(key).cloned())
+    /// Look up a key in a page. Returns `null` for absent keys or unloaded pages.
+    #[wasm_bindgen(js_name = pageGetBytes)]
+    pub fn page_get_bytes(&self, name: &str, key: &str) -> Option<Vec<u8>> {
+        self.pages
+            .get(name)
+            .and_then(|p| p.get(key).map(<[u8]>::to_vec))
     }
 
-    /// Set a key in a page. Auto-creates the in-memory page if it doesn't
-    /// exist yet. The change is *not* persisted until the caller invokes
-    /// `pageEncrypt(name)` and writes the resulting blob to IDB themselves.
-    #[wasm_bindgen(js_name = pageSet)]
-    pub fn page_set(&mut self, name: &str, key: &str, value: &str) {
+    /// Set a key in a page. Auto-creates the in-memory page if it doesn't exist yet.
+    /// The change is not persisted until the caller invokes `pageEncrypt(name)`.
+    #[wasm_bindgen(js_name = pageSetBytes)]
+    pub fn page_set_bytes(&mut self, name: &str, key: &str, value: &[u8]) {
         self.pages
             .entry(name.to_owned())
             .or_default()
-            .set(key, value);
+            .set(key, value.to_vec());
     }
 
     /// Delete a key from a page. No-op if the page or key doesn't exist.
-    #[wasm_bindgen(js_name = pageDelete)]
-    pub fn page_delete(&mut self, name: &str, key: &str) {
+    #[wasm_bindgen(js_name = pageDeleteBytes)]
+    pub fn page_delete_bytes(&mut self, name: &str, key: &str) {
         if let Some(p) = self.pages.get_mut(name) {
             p.delete(key);
         }
     }
 
-    /// Return all entries in a page as a JS object `{ key: value, ... }`.
+    /// Return all entries in a page as a JS object `{ key: Uint8Array, ... }`.
     /// Empty object for absent / unloaded pages.
-    #[wasm_bindgen(js_name = pageEntries)]
-    pub fn page_entries(&self, name: &str) -> Result<JsValue, JsError> {
-        let map: BTreeMap<&String, &String> = self
-            .pages
-            .get(name)
-            .map(|p| p.entries.iter().collect())
-            .unwrap_or_default();
-        serde_wasm_bindgen::to_value(&map)
-            .map_err(|_| VaultError::Internal("page entries serialize").into())
+    #[wasm_bindgen(js_name = pageEntriesBytes)]
+    pub fn page_entries_bytes(&self, name: &str) -> Result<JsValue, JsError> {
+        use js_sys::{Object, Uint8Array};
+        let obj = Object::new();
+        if let Some(page) = self.pages.get(name) {
+            for (k, v) in &page.entries {
+                let arr = Uint8Array::from(v.as_slice());
+                js_sys::Reflect::set(&obj, &k.into(), &arr.into())
+                    .map_err(|_| VaultError::Internal("pageEntriesBytes reflect set failed"))?;
+            }
+        }
+        Ok(obj.into())
     }
 
     /// Encrypt the in-memory page state for IDB write. Increments the page's
@@ -254,6 +263,131 @@ impl Vault {
     pub fn identity_open(&self, purpose: &str) -> Result<IdentityHandle, JsError> {
         let id = PurposeIdentity::derive(&self.root_seed, purpose)?;
         Ok(IdentityHandle { inner: id })
+    }
+
+    // ── Capability tokens ────────────────────────────────────────────────────
+
+    /// Issue a session capability token.
+    ///
+    /// Generates a random 32-byte token and uses it to wrap the vault's root
+    /// seed under `HKDF(token, "aegis-capability-v1")`. The caller stores the
+    /// returned `blob` in IDB and the `token` in sessionStorage.
+    ///
+    /// On reload, pass both back to `Vault::unlock_with_capability` to
+    /// reconstitute the vault without re-entering the passphrase. On explicit
+    /// lock, the IDB blob must be deleted so the token becomes useless.
+    #[wasm_bindgen(js_name = "issueCapability")]
+    pub fn issue_capability(&self) -> Result<CapabilityBundle, JsError> {
+        self.issue_capability_impl().map_err(JsError::from)
+    }
+
+    pub(crate) fn issue_capability_impl(&self) -> Result<CapabilityBundle, VaultError> {
+        let mut token = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(token.as_mut()).map_err(|_| VaultError::Internal("getrandom"))?;
+
+        let mut iv = [0u8; AEAD_NONCE_LEN];
+        getrandom::getrandom(&mut iv).map_err(|_| VaultError::Internal("getrandom"))?;
+
+        // Distinct AAD from the meta-blob path ("aegis-root-seed-v1") so a
+        // capability blob cannot be replayed as a meta record and vice versa.
+        let wrapping_key = hkdf_expand_32(token.as_ref(), b"aegis-capability-v1");
+        let ct = aead_encrypt_with_iv(
+            &wrapping_key,
+            &iv,
+            self.root_seed.as_ref(),
+            b"aegis-root-seed-capability-v1",
+        )?;
+        if ct.len() != ROOT_SEED_CT_LEN {
+            return Err(VaultError::Internal(
+                "unexpected capability ciphertext length",
+            ));
+        }
+
+        let mut blob = Vec::with_capacity(AEAD_NONCE_LEN + ROOT_SEED_CT_LEN);
+        blob.extend_from_slice(&iv);
+        blob.extend_from_slice(&ct);
+
+        Ok(CapabilityBundle {
+            token: Zeroizing::new(token.to_vec()),
+            blob,
+        })
+    }
+
+    /// Unlock a vault from a capability token + blob without the passphrase.
+    ///
+    /// `token` is the value previously returned by `issue_capability` and
+    /// stored in sessionStorage. `blob` is the companion value stored in IDB.
+    /// `meta_blob` is the vault's meta record (IDB key `meta-v1`) — needed to
+    /// reconstruct the `Vault` struct's cached header.
+    #[wasm_bindgen(js_name = "unlockWithCapability")]
+    pub fn unlock_with_capability(
+        token: &[u8],
+        blob: &[u8],
+        meta_blob: &[u8],
+    ) -> Result<Vault, JsError> {
+        Self::unlock_with_capability_impl(token, blob, meta_blob).map_err(JsError::from)
+    }
+
+    pub(crate) fn unlock_with_capability_impl(
+        token: &[u8],
+        blob: &[u8],
+        meta_blob: &[u8],
+    ) -> Result<Vault, VaultError> {
+        if token.len() != 32 {
+            return Err(VaultError::Format("capability token wrong length"));
+        }
+        let expected_len = AEAD_NONCE_LEN + ROOT_SEED_CT_LEN;
+        if blob.len() != expected_len {
+            return Err(VaultError::Format("capability blob wrong length"));
+        }
+        let iv: [u8; AEAD_NONCE_LEN] = blob[..AEAD_NONCE_LEN]
+            .try_into()
+            .map_err(|_| VaultError::Format("capability blob iv"))?;
+        let ct = &blob[AEAD_NONCE_LEN..];
+        // Must mirror the AAD used in issue_capability_impl.
+        let wrapping_key = hkdf_expand_32(token, b"aegis-capability-v1");
+        let pt = aead_decrypt(&wrapping_key, &iv, ct, b"aegis-root-seed-capability-v1")
+            .map_err(|_| VaultError::Aead)?;
+        if pt.len() != ROOT_SEED_LEN {
+            return Err(VaultError::Internal(
+                "unexpected capability plaintext length",
+            ));
+        }
+        let mut root_seed = Zeroizing::new([0u8; ROOT_SEED_LEN]);
+        root_seed.copy_from_slice(&pt);
+        Ok(Vault {
+            root_seed,
+            meta_blob: meta_blob.to_vec(),
+            pages: BTreeMap::new(),
+        })
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// CapabilityBundle
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Returned by `Vault::issue_capability`. Contains the two halves of a
+/// session capability: the `token` (stored in sessionStorage by the caller)
+/// and the `blob` (stored in IDB). Neither half is useful without the other.
+#[wasm_bindgen]
+pub struct CapabilityBundle {
+    token: Zeroizing<Vec<u8>>,
+    blob: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl CapabilityBundle {
+    /// 32-byte random session token. Store in sessionStorage.
+    #[wasm_bindgen(getter)]
+    pub fn token(&self) -> Vec<u8> {
+        self.token.to_vec()
+    }
+
+    /// Encrypted root seed blob. Store in IDB alongside `meta-v1`.
+    #[wasm_bindgen(getter)]
+    pub fn blob(&self) -> Vec<u8> {
+        self.blob.clone()
     }
 }
 
@@ -282,12 +416,17 @@ impl IdentityHandle {
         self.inner.pubkey().to_vec()
     }
 
-    /// Sign canonical bytes under domain separation.
+    /// Sign canonical bytes with the derived per-purpose Ed25519 key.
     ///
-    /// The signature is over `Sha512(purpose_tag || canonical_bytes)`. A
+    /// The signature is raw Ed25519 over `canonical_bytes` — no prehash;
+    /// verifiers check `Ed25519(pubkey, canonical_bytes)` directly. A
     /// signature produced for purpose A will NOT verify against purpose B's
-    /// pubkey, even for identical canonical bytes. Verifiers must replicate
-    /// the same prehash; see README §"Signature verification".
+    /// pubkey (different derived keys), even for identical canonical bytes.
+    /// Within a purpose, message-level domain separation is the caller's
+    /// responsibility: frame or tag the bytes before signing.
+    ///
+    /// Ed25519 signatures are malleable under non-strict verification; do
+    /// not use signature bytes as a unique identifier or dedup key.
     #[wasm_bindgen]
     pub fn sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
         self.inner.sign(canonical_bytes).to_vec()
@@ -380,19 +519,19 @@ mod tests {
     #[test]
     fn pages_roundtrip_within_session() {
         let mut v = Vault::create_new("pw", None).unwrap();
-        v.page_set("auth", "refresh_token", "abc123");
-        v.page_set("auth", "client_id", "client-xyz");
+        v.page_set_bytes("auth", "refresh_token", b"abc123");
+        v.page_set_bytes("auth", "client_id", b"client-xyz");
         let blob = v.page_encrypt("auth").unwrap();
 
         let mut v2 = Vault::unlock(&v.meta_blob(), "pw", None).unwrap();
         v2.page_load("auth", &blob).unwrap();
         assert_eq!(
-            v2.page_get("auth", "refresh_token"),
-            Some("abc123".to_string())
+            v2.page_get_bytes("auth", "refresh_token"),
+            Some(b"abc123".to_vec())
         );
         assert_eq!(
-            v2.page_get("auth", "client_id"),
-            Some("client-xyz".to_string())
+            v2.page_get_bytes("auth", "client_id"),
+            Some(b"client-xyz".to_vec())
         );
     }
 
@@ -425,5 +564,72 @@ mod tests {
         assert_eq!(pk_a_v1, pk_a_v2);
         assert_eq!(pk_b_v1, pk_b_v2);
         assert_ne!(pk_a_v1, pk_b_v1);
+    }
+
+    #[test]
+    fn capability_roundtrip_preserves_identity() {
+        let v1 = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v1.meta_blob();
+        let pk1 = v1
+            .identity_open("hyprstream-rpc-envelope-v1")
+            .unwrap()
+            .pubkey();
+
+        let bundle = v1.issue_capability_impl().unwrap();
+        assert_eq!(bundle.token.len(), 32);
+        assert_eq!(bundle.blob.len(), AEAD_NONCE_LEN + ROOT_SEED_CT_LEN);
+
+        let v2 = Vault::unlock_with_capability_impl(&bundle.token, &bundle.blob, &meta).unwrap();
+        let pk2 = v2
+            .identity_open("hyprstream-rpc-envelope-v1")
+            .unwrap()
+            .pubkey();
+        assert_eq!(pk1, pk2);
+    }
+
+    #[test]
+    fn capability_wrong_token_fails() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v.meta_blob();
+        let bundle = v.issue_capability_impl().unwrap();
+        let bad_token = vec![0u8; 32];
+        assert!(Vault::unlock_with_capability_impl(&bad_token, &bundle.blob, &meta).is_err());
+    }
+
+    #[test]
+    fn capability_short_token_fails() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v.meta_blob();
+        let bundle = v.issue_capability_impl().unwrap();
+        let short_token = &bundle.token[..16];
+        assert!(Vault::unlock_with_capability_impl(short_token, &bundle.blob, &meta).is_err());
+    }
+
+    #[test]
+    fn capability_truncated_blob_fails() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v.meta_blob();
+        let bundle = v.issue_capability_impl().unwrap();
+        let short_blob = &bundle.blob[..10];
+        assert!(Vault::unlock_with_capability_impl(&bundle.token, short_blob, &meta).is_err());
+    }
+
+    #[test]
+    fn capability_tampered_blob_fails() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let meta = v.meta_blob();
+        let bundle = v.issue_capability_impl().unwrap();
+        let mut bad_blob = bundle.blob.clone();
+        bad_blob[20] ^= 0xFF;
+        assert!(Vault::unlock_with_capability_impl(&bundle.token, &bad_blob, &meta).is_err());
+    }
+
+    #[test]
+    fn each_capability_issue_produces_unique_token() {
+        let v = Vault::create_new_impl("pw", None).unwrap();
+        let b1 = v.issue_capability_impl().unwrap();
+        let b2 = v.issue_capability_impl().unwrap();
+        assert_ne!(b1.token, b2.token);
+        assert_ne!(b1.blob, b2.blob);
     }
 }

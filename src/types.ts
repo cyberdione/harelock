@@ -50,16 +50,27 @@ export interface VaultClient {
   exists(): Promise<boolean>;
   create(passphrase: string, prfOutput?: Uint8Array): Promise<void>;
   unlock(passphrase: string, prfOutput?: Uint8Array): Promise<void>;
+  /**
+   * Unlock from a session capability token previously returned by `issueCapability`.
+   * Does not require the passphrase. Throws if no capability blob is stored in IDB.
+   */
+  unlockWithCapability(token: Uint8Array): Promise<void>;
+  /**
+   * Issue a session capability token. The vault must be unlocked. Stores the
+   * encrypted blob in IDB and returns the 32-byte token — store it in
+   * sessionStorage. On `lock()`, the IDB blob is deleted automatically.
+   */
+  issueCapability(): Promise<Uint8Array>;
   startEphemeral(): Promise<void>;
   /** Lock is synchronous — local zeroize, fire-and-forget in iframe mode. */
   lock(): void;
   delete(): Promise<void>;
 
   // ── Pages (async — RTT in iframe mode, microtask in process mode) ────────
-  pageGet(name: string, key: string): Promise<string | null>;
-  pageSet(name: string, key: string, value: string): Promise<void>;
-  pageDelete(name: string, key: string): Promise<void>;
-  pageEntries(name: string): Promise<Record<string, string>>;
+  pageGetBytes(name: string, key: string): Promise<Uint8Array | null>;
+  pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void>;
+  pageDeleteBytes(name: string, key: string): Promise<void>;
+  pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>>;
 
   // ── Identity ──────────────────────────────────────────────────────────────
   identityOpen(purpose: string): Promise<IdentityHandleClient>;
@@ -78,12 +89,18 @@ export interface IdentityHandleClient {
   readonly pubkey: Uint8Array;
 
   /**
-   * Sign canonical bytes under domain separation.
+   * Sign canonical bytes with the derived per-purpose Ed25519 key.
    *
-   * The signature is over `SHA-512(purpose_tag || canonical_bytes)` using
-   * Ed25519. Cross-protocol attacks against other purposes' signing oracles
-   * are structurally impossible — a signature produced for purpose A does
-   * not verify under purpose B's pubkey even with identical canonical bytes.
+   * The signature is raw Ed25519 over `canonicalBytes` — no prehash;
+   * verifiers check `Ed25519(pubkey, canonicalBytes)` directly. A signature
+   * produced for purpose A does not verify under purpose B's pubkey
+   * (different derived keys). Within a purpose, message-level domain
+   * separation is the caller's responsibility: frame or tag the bytes
+   * before signing.
+   *
+   * Ed25519 signatures are malleable under non-strict verification; never
+   * use signature bytes as a unique identifier or dedup key — key off the
+   * signed message (and signer pubkey) instead.
    */
   sign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 

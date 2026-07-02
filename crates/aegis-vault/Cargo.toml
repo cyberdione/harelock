@@ -20,9 +20,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasm-bindgen   = "0.2"
 js-sys         = "0.3"
-serde          = { version = "1", features = ["derive"] }
-serde_json     = "1"
-serde-wasm-bindgen = "0.6"
+capnp          = "0.20"
 thiserror      = "1"
 zeroize        = { version = "1", features = ["derive"] }
 getrandom      = { version = "0.2", features = ["js"] }
@@ -41,6 +39,9 @@ hmac           = "0.12"
 # Signatures
 ed25519-dalek  = { version = "2", default-features = false, features = ["zeroize", "digest", "rand_core"] }
 x25519-dalek   = { version = "2", default-features = false, features = ["zeroize", "static_secrets"] }
+
+[build-dependencies]
+capnpc         = "0.20"
 
 [features]
 default = []
