@@ -30,8 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `capnp`/`tsc` shims on `PATH`, and asserts none fire.
 - `.github/workflows/publish.yml`: release workflow. `main` → `staging`
   dist-tag prerelease only; protected `vX.Y.Z` tags → immutable `latest` semver
-  with npm Sigstore provenance (`--provenance`). Fails closed on missing
-  `NPM_TOKEN`, version/tag drift, or absent prebuilt artifacts.
+  with npm Sigstore provenance (`--provenance`). Authenticates via **npm
+  Trusted Publishing over OIDC** — no npm token or `NPM_TOKEN` secret of any
+  kind; trust is configured on the npm side as a trusted publisher. Fails
+  closed on unavailable OIDC, an unconfigured trusted publisher (the publish
+  is rejected), version/tag drift, or absent prebuilt artifacts.
 
 ### Removed
 - `"prepare": "npm run build"` from package.json (replaced by

@@ -65,8 +65,10 @@ npm install @cyberdione/aegis-vault-web@staging
 
 Every release carries two independent pieces of integrity evidence:
 
-1. **npm provenance** — the published tarball is attested to its source commit
-   and workflow run via Sigstore. Verify with:
+1. **npm provenance** — publishes run from CI via **npm Trusted Publishing**
+   (OIDC, no stored npm token) and are published with `--provenance`, so each
+   tarball is attested to its source commit and workflow run via Sigstore.
+   Verify with:
    ```bash
    npm audit signatures
    npm view @cyberdione/aegis-vault-web@<version> --json   # dist.provenance field

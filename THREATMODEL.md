@@ -196,6 +196,13 @@ tarball, so a consumer's `npm install` never compiles Rust or runs `wasm-pack`,
 shrinks the install-time attack surface to npm itself and the bytes in the
 tarball, rather than the consumer's native toolchain.
 
+Publishing uses **npm Trusted Publishing over OIDC** — no long-lived npm token
+is stored as a CI secret. The npm CLI exchanges GitHub's short-lived OIDC
+identity token for a one-time publish credential, and npm only honors the
+publish when it comes from the configured trusted publisher (this repo +
+`publish.yml` workflow + environment). There is no `NPM_TOKEN`/`NODE_AUTH_TOKEN`
+secret to rotate or leak.
+
 Integrity and provenance controls (defense in depth):
 
 - **npm Sigstore provenance** — every release is published with `--provenance`,

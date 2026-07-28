@@ -1,39 +1,44 @@
 # Publish @cyberdione/aegis-vault-web as a prebuilt browser package.
 #
-# Dist-tag / release policy (see result-publish-aegis-web.md for the full
-# registry/namespace/permissions story):
+# Authentication: npm Trusted Publishing over OIDC. There is NO npm token and
+# NO NPM_TOKEN/NODE_AUTH_TOKEN secret of any kind — the npm CLI exchanges
+# GitHub's short-lived OIDC token for a one-time publish credential at
+# `npm publish` time. Trust is established ENTIRELY on the npm side by a
+# "trusted publisher" configured for this package (see report §2):
+#
+#   GitHub org      : cyberdione
+#   GitHub repo     : aegis-vault
+#   Workflow file   : publish.yml
+#   Allowed action  : npm publish
+#   Environment     : (blank, or pin per-environment — see report)
+#
+# Dist-tag / release policy:
 #
 #   push to main      →  staging dist-tag only.
 #                        Version is a prerelease: <base>-staging.<run>+<sha>.
-#                        Never published as `latest`; never a clean semver.
-#                        Republishable (new run → new prerelease version).
+#                        Never `latest`; never a clean semver. Republishable.
+#                        (A `--tag staging` publish is a direct publish under
+#                        the npm-publish allowed action — NOT `npm stage
+#                        publish`, which is npm's separate approval area.)
 #
 #   tag vMAJOR.MINOR.PATCH  →  latest dist-tag, immutable production release.
-#                        The tag MUST equal package.json's version (asserted;
-#                        drift fails the build). npm itself forbids
-#                        republishing that version, so production artifacts are
-#                        immutable. Production consumers pin exact versions.
+#                        Tag MUST equal package.json version (asserted; drift
+#                        fails the build). npm forbids republishing a version,
+#                        so production artifacts are immutable. Production
+#                        consumers pin exact versions.
 #
 #   anything else     →  no publish.
 #
-# Fail-closed contract:
-#   - The first step aborts the job if NPM_TOKEN is absent (credentials missing
-#     ⇒ the release condition is absent ⇒ fail closed, red CI, nothing ships).
+# Fail-closed contract (no stored credentials to leak):
+#   - OIDC availability guard: aborts before the expensive build if the runner
+#     cannot mint an OIDC token (id-token permission removed / not in CI).
+#   - The publish itself is the definitive trust check: `npm publish` fails if
+#     the trusted publisher is not configured for (repo, workflow, environment).
 #   - `prepublishOnly` rebuilds dist/+pkg/; `prepack` (assert-prebuilt.mjs)
 #     refuses to pack if any prebuilt artifact is missing.
-#   - `npm publish --provenance` ties every tarball to its source commit via
-#     npm Sigstore attestation; the build is aborted if provenance cannot be
-#     produced (no OIDC / npm not configured).
+#   - `--provenance` ties every tarball to its source commit via Sigstore; the
+#     publish is aborted if the attestation cannot be produced.
 #   - Production tags are asserted to match package.json version before publish.
-#
-# Required npm-side configuration (NOT done here — listed in the report):
-#   - npm account owns / is invited to the @cyberdione org scope.
-#   - NPM_TOKEN secret: a granular access token (or automation token) with
-#     `publish` on @cyberdione/aegis-vault-web, 2FA = "auth only".
-#   - npm provenance enabled for the package (public package + GitHub Actions
-#     OIDC trusted publisher, or provenance via the token).
-#   - GitHub: tag protection rule requiring v* tags to be created by maintainers
-#     only (protected tag). Branch protection on main.
 
 name: publish
 
@@ -42,30 +47,37 @@ on:
     branches: [main]
     tags: ['v*']
 
-# Prevent concurrent production publishes from racing; staging can queue.
+# Prevent concurrent publishes from racing per ref.
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: read
-  # Required for npm provenance (Sigstore OIDC attestation).
+  # Required for OIDC trusted publishing + npm Sigstore provenance.
   id-token: write
 
 jobs:
   publish:
-    name: publish (prebuilt)
+    name: publish (prebuilt, OIDC)
     runs-on: ubuntu-latest
+    # GitHub environments gate WHO can publish from WHERE:
+    #   - `staging` environment → restrict to the `main` branch
+    #   - `release`  environment → restrict to `v*` tags, optional required
+    #                               reviewers for a human gate on production.
+    # The OIDC token carries this environment name; npm's trusted-publisher
+    # config may pin it (recommended) or leave it blank.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'staging' }}
 
     steps:
-      - name: Fail closed if NPM_TOKEN is not configured
-        # Credentials / release conditions absent → refuse to publish. This
-        # fails the job loudly (red CI) on both main and production tags until
-        # npm publishing is configured, rather than silently shipping nothing.
-        if: ${{ secrets.NPM_TOKEN == '' }}
+      - name: Fail closed if OIDC is unavailable
+        # `ACTIONS_ID_TOKEN_REQUEST_URL` is present iff the job has id-token:
+        # write AND is running on GitHub Actions. No token → no trusted
+        # publish → abort before spending the build budget.
+        if: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL == '' }}
         run: |
-          echo "::error::NPM_TOKEN secret is not configured — refusing to publish (fail closed)."
-          echo "Configure an npm automation/granular token with publish rights on @cyberdione/aegis-vault-web."
+          echo "::error::OIDC token request URL is not set — cannot use npm Trusted Publishing."
+          echo "Ensure the job grants id-token: write and runs on GitHub Actions. No npm token is used."
           exit 1
 
       - uses: actions/checkout@v6
@@ -91,6 +103,7 @@ jobs:
           node-version: '20'
           cache: 'npm'
           registry-url: 'https://registry.npmjs.org'
+          # NOTE: deliberately NO token. Authentication is via OIDC at publish.
 
       - name: npm ci
         run: npm ci --ignore-scripts
@@ -137,10 +150,12 @@ jobs:
         if: steps.rel.outputs.tag == 'staging'
         run: npm run integrity
 
-      - name: npm publish
+      - name: npm publish (OIDC trusted publishing, no token)
+        # With id-token: write + registry-url configured and no NODE_AUTH_TOKEN,
+        # the npm CLI performs the OIDC exchange for a one-time credential.
+        # --provenance produces the Sigstore attestation; if the trusted
+        # publisher is not configured on npm, this step fails closed.
         run: npm publish --access public --provenance --tag "${{ steps.rel.outputs.tag }}"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Upload publish evidence
         uses: actions/upload-artifact@v7
