@@ -1,0 +1,152 @@
+# Publish @cyberdione/aegis-vault-web as a prebuilt browser package.
+#
+# Dist-tag / release policy (see result-publish-aegis-web.md for the full
+# registry/namespace/permissions story):
+#
+#   push to main      →  staging dist-tag only.
+#                        Version is a prerelease: <base>-staging.<run>+<sha>.
+#                        Never published as `latest`; never a clean semver.
+#                        Republishable (new run → new prerelease version).
+#
+#   tag vMAJOR.MINOR.PATCH  →  latest dist-tag, immutable production release.
+#                        The tag MUST equal package.json's version (asserted;
+#                        drift fails the build). npm itself forbids
+#                        republishing that version, so production artifacts are
+#                        immutable. Production consumers pin exact versions.
+#
+#   anything else     →  no publish.
+#
+# Fail-closed contract:
+#   - The first step aborts the job if NPM_TOKEN is absent (credentials missing
+#     ⇒ the release condition is absent ⇒ fail closed, red CI, nothing ships).
+#   - `prepublishOnly` rebuilds dist/+pkg/; `prepack` (assert-prebuilt.mjs)
+#     refuses to pack if any prebuilt artifact is missing.
+#   - `npm publish --provenance` ties every tarball to its source commit via
+#     npm Sigstore attestation; the build is aborted if provenance cannot be
+#     produced (no OIDC / npm not configured).
+#   - Production tags are asserted to match package.json version before publish.
+#
+# Required npm-side configuration (NOT done here — listed in the report):
+#   - npm account owns / is invited to the @cyberdione org scope.
+#   - NPM_TOKEN secret: a granular access token (or automation token) with
+#     `publish` on @cyberdione/aegis-vault-web, 2FA = "auth only".
+#   - npm provenance enabled for the package (public package + GitHub Actions
+#     OIDC trusted publisher, or provenance via the token).
+#   - GitHub: tag protection rule requiring v* tags to be created by maintainers
+#     only (protected tag). Branch protection on main.
+
+name: publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+# Prevent concurrent production publishes from racing; staging can queue.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Required for npm provenance (Sigstore OIDC attestation).
+  id-token: write
+
+jobs:
+  publish:
+    name: publish (prebuilt)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fail closed if NPM_TOKEN is not configured
+        # Credentials / release conditions absent → refuse to publish. This
+        # fails the job loudly (red CI) on both main and production tags until
+        # npm publishing is configured, rather than silently shipping nothing.
+        if: ${{ secrets.NPM_TOKEN == '' }}
+        run: |
+          echo "::error::NPM_TOKEN secret is not configured — refusing to publish (fail closed)."
+          echo "Configure an npm automation/granular token with publish rights on @cyberdione/aegis-vault-web."
+          exit 1
+
+      - uses: actions/checkout@v6
+
+      - name: Install capnproto
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: latest
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: npm ci
+        run: npm ci --ignore-scripts
+
+      - name: Build prebuilt artifacts (wasm + ts + integrity)
+        run: npm run build
+
+      - name: Smoke-test the packed tarball before publish
+        run: npm run smoke
+
+      - name: Resolve dist-tag + version from ref
+        id: rel
+        run: |
+          set -euo pipefail
+          base=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            sha=$(echo "$GITHUB_SHA" | cut -c1-7)
+            version="${base}-staging.${{ github.run_number }}+${sha}"
+            tag="staging"
+            channel="staging (main HEAD — NOT for production)"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tagver="${GITHUB_REF#refs/tags/v}"
+            if [ "$tagver" != "$base" ]; then
+              echo "::error::Release tag v$tagver does not match package.json version $base — refusing to publish."
+              exit 1
+            fi
+            version="$base"
+            tag="latest"
+            channel="latest (immutable production release)"
+          else
+            echo "::error::Unexpected ref $GITHUB_REF — no publish path."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=$tag version=$version ($channel)"
+
+      - name: Set package version (staging prerelease only)
+        if: steps.rel.outputs.tag == 'staging'
+        run: npm version "${{ steps.rel.outputs.version }}" --no-git-tag-version --allow-same-version
+
+      - name: Re-run integrity after version bump
+        if: steps.rel.outputs.tag == 'staging'
+        run: npm run integrity
+
+      - name: npm publish
+        run: npm publish --access public --provenance --tag "${{ steps.rel.outputs.tag }}"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Upload publish evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: aegis-vault-publish-${{ steps.rel.outputs.tag }}-${{ github.run_number }}
+          path: |
+            dist/integrity.json
+            *.tgz
+          retention-days: 30

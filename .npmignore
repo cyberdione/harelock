@@ -1,42 +1,49 @@
-# .npmignore — what to EXCLUDE from the npm package.
+# .npmignore — backstop for what to EXCLUDE from the npm package.
 #
-# npm uses .npmignore if present; otherwise falls back to .gitignore.
-# Our .gitignore excludes /pkg/ and /dist/ (because those are build
-# outputs and should never be in git history). But npm DOES need to
-# include them in the published package, since consumers can't run
-# wasm-pack during install — the `prepare` script builds them at
-# install time and npm packs the result.
+# The authoritative inclusion list is the `files` allowlist in package.json:
+#   ["dist", "pkg", "README.md", "THREATMODEL.md", "CHANGELOG.md"]
+# npm packs exactly those + the always-included package.json / LICENSE. So
+# `src/`, the Rust crate source, and the build scripts never reach a consumer.
 #
-# This file overrides .gitignore for npm's purposes, so pkg/ and
-# dist/ ship in the package while still being gitignored.
+# dist/ and pkg/ are gitignored (build outputs, never committed) but ARE
+# shipped: the package is PREBUILT. This file overrides .gitignore for npm's
+# purposes so the freshly-built dist/ + pkg/ are included in the tarball, while
+# target/ and the Rust source tree stay out. The `prepack` lifecycle hook
+# (scripts/assert-prebuilt.mjs) fails the publish if dist/ or pkg/ are missing.
 
-# Rust build artifacts (huge, not needed by consumers)
+# Rust build artifacts (huge, not for consumers)
 target/
 Cargo.lock
 **/*.rs.bk
 
-# Rust source (consumers get pre-built wasm via prepare script; they
-# don't need the Rust crate source tree at install time)
+# Rust crate source — consumers get prebuilt wasm, not the crate tree
 crates/
+
+# Build scripts — consumer never builds, so the scripts are not shipped
+scripts/
+
+# TypeScript + Rust sources — prebuilt dist/ is the shipped artifact
+src/
+*.rs
+*.capnp
+tsconfig.json
+clippy.toml
 
 # Repo-level docs not shipped in the npm package
 .github/
 docs/
-tests/
 
 # Node dev artifacts
 node_modules/
 npm-debug.log*
 .npm/
 
-# Editor
+# Editor / OS
 .vscode/
 .idea/
 *.swp
 *.swo
 .DS_Store
-
-# OS / misc
 *.log
 .env
 .env.local
