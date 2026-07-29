@@ -28,13 +28,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/smoke-pack.mjs`: consumer-install smoke test — packs the tarball,
   installs it in a clean project with sentinel `wasm-pack`/`cargo`/`rustc`/
   `capnp`/`tsc` shims on `PATH`, and asserts none fire.
-- `.github/workflows/publish.yml`: release workflow. `main` → `staging`
-  dist-tag prerelease only; protected `vX.Y.Z` tags → immutable `latest` semver
-  with npm Sigstore provenance (`--provenance`). Authenticates via **npm
-  Trusted Publishing over OIDC** — no npm token or `NPM_TOKEN` secret of any
-  kind; trust is configured on the npm side as a trusted publisher. Fails
-  closed on unavailable OIDC, an unconfigured trusted publisher (the publish
-  is rejected), version/tag drift, or absent prebuilt artifacts.
+- `.github/workflows/publish.yml`: **staging-only, manually triggered**
+  (`workflow_dispatch`) release workflow. It deliberately does NOT publish on
+  push to main, so an unreviewed merge cannot mutate the registry; the
+  dispatcher must supply the exact SHA-derived version and the job aborts on
+  mismatch (explicit approval gate). Authenticates via **npm Trusted Publishing
+  over OIDC** — no npm token or `NPM_TOKEN`/`NODE_AUTH_TOKEN` secret of any
+  kind; `npm publish --access public --provenance --tag staging`. Production
+  (`latest`) is intentionally NOT implemented; the existing `v0.4.0` tag is not
+  moved/reused — a future production release needs a separately reviewed new
+  version + tag. Fails closed on unavailable OIDC, an unconfigured trusted
+  publisher (the publish is rejected), version mismatch, or absent prebuilt
+  artifacts.
+- Exact toolchain pins for deterministic Trusted Publishing: Node 24, npm
+  11.6.2 (Trusted Publishing needs npm ≥ 11.5.1 / Node ≥ 22.14), Rust 1.97.0,
+  wasm-pack 0.13.1. No floating `stable`/`latest` toolchain selectors.
+
+### Changed — release line and lockfile metadata
+- Advance the dev/release line to **0.4.1** (`package.json` + root
+  `package-lock.json` metadata). The existing `v0.4.0` tag is unchanged and
+  not reused; no `v0.4.1` tag is created (staging prereleases only).
+- Reconciled root `package-lock.json` metadata with the package (was stale at
+  `0.3.0`). Lockfile v3 preserved; regenerated with `--package-lock-only
+  --ignore-scripts` (no install-time scripts run). Only the two root `version`
+  fields changed.
 
 ### Removed
 - `"prepare": "npm run build"` from package.json (replaced by

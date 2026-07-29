@@ -45,15 +45,16 @@ published once and can never be overwritten on the registry.
 ```
 
 ```bash
-# Pre-release / CI consumption from main HEAD. Moves on every push; do not
-# use in production. Published under the `staging` dist-tag as a prerelease.
+# Pre-release / integration consumption. A maintainer manually dispatches the
+# publish workflow against a reviewed commit, so each staging version maps to
+# one exact source commit. Do not use in production.
 npm install @cyberdione/aegis-vault-web@staging
 ```
 
 | Dist-tag | Source | Stability | Use |
 | --- | --- | --- | --- |
 | `latest` | protected `vX.Y.Z` tag | immutable semver | production (pin exact) |
-| `staging` | `main` HEAD | prerelease (`<ver>-staging.<run>+<sha>`) | integration / CI only |
+| `staging` | manually dispatched from a reviewed `main` commit | prerelease (`<ver>-staging.g<12hex-sha>`) | integration only |
 
 > Git installs (`github:cyberdione/aegis-vault#…`) are **not** a supported
 > consumer path: the published tarball is prebuilt, so the registry package is
