@@ -196,26 +196,40 @@ tarball, so a consumer's `npm install` never compiles Rust or runs `wasm-pack`,
 shrinks the install-time attack surface to npm itself and the bytes in the
 tarball, rather than the consumer's native toolchain.
 
-Publishing uses **npm Trusted Publishing over OIDC** — no long-lived npm token
-is stored as a CI secret. The npm CLI exchanges GitHub's short-lived OIDC
-identity token for a one-time publish credential, and npm only honors the
-publish when it comes from the configured trusted publisher (this repo +
-`publish.yml` workflow + environment). There is no `NPM_TOKEN`/`NODE_AUTH_TOKEN`
-secret to rotate or leak.
+Steady-state publishing uses **npm Trusted Publishing over OIDC** — no
+long-lived npm token is stored as a CI secret. The npm CLI exchanges GitHub's
+short-lived OIDC identity token for a one-time publish credential, and npm only
+honors the publish when it comes from the configured trusted publisher (this
+repo + `publish.yml` workflow + `staging` environment). There is no
+`NPM_TOKEN`/`NODE_AUTH_TOKEN` secret to rotate or leak.
+
+> **Bootstrap caveat.** npm Sigstore provenance can only be produced from a
+> supported CI environment with a configured trusted publisher, and trusted-
+> publisher configuration requires the package to already exist on the
+> registry. The **first** staging publication is therefore a locally
+> authenticated bootstrap that **intentionally has no provenance**; it is
+> confined to one reviewed prerelease under the `staging` dist-tag. Steady-
+> state OIDC publication (with `--provenance`) begins only after the package
+> exists AND the trusted publisher + protected `staging` GitHub environment are
+> configured. The byte-level `dist/integrity.json` manifest covers every
+> release from the first bootstrap onward.
 
 Integrity and provenance controls (defense in depth):
 
-- **npm Sigstore provenance** — every release is published with `--provenance`,
-  attesting the tarball to the exact git commit and CI workflow run that built
-  it. Consumers verify with `npm audit signatures`.
-- **`dist/integrity.json`** — a SHA-256 manifest of every shipped file, shipped
-  in the tarball and verifiable out-of-band (`scripts/verify-integrity.mjs`).
+- **`dist/integrity.json`** — a SHA-256 manifest of **every shipped file except
+  the manifest itself** (including `package.json` and `LICENSE`), shipped in the
+  tarball and verifiable out-of-band. The verifier (`scripts/verify-integrity.mjs`)
+  fails on any missing, unexpected, or mismatched payload file.
+- **npm Sigstore provenance** *(steady-state only — see caveat above)* — once
+  OIDC Trusted Publishing is configured, releases are published with
+  `--provenance`, attesting the tarball to the exact git commit and CI workflow
+  run. Consumers verify with `npm audit signatures`.
 - **`prepack` fail-closed** — publish refuses to produce a tarball unless the
   prebuilt artifacts and integrity manifest are present.
-- **Immutability / pinning** — `latest` carries only immutable semver releases
-  cut from protected `vX.Y.Z` tags (npm forbids republishing a version).
-  Production consumers pin exact versions; `staging` (main HEAD) is a moving
-  prerelease for integration only.
+- **No `latest` yet.** There is no production release. A future `latest` would
+  carry immutable semver from a separately reviewed, protected `vX.Y.Z` tag
+  (npm forbids republishing a version); until then only `staging` prereleases
+  (each attributable to one exact source commit) exist, for integration only.
 
 This is a distribution-policy control, not a cryptographic guarantee of the
 wasm itself — consumers still ultimately trust the registry and the published

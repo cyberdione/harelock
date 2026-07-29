@@ -62,19 +62,34 @@ jobs:
   publish-staging:
     name: publish staging (OIDC, manual)
     runs-on: ubuntu-latest
-    # GitHub `staging` environment: operator adds a required-reviewer gate and
-    # restricts to the main branch (source-side approval; not auto-fired).
+    # GitHub `staging` environment. The `environment: staging` reference here
+    # is ONLY a label until an operator configures protection on the hosted
+    # side (this lane does not change hosted settings). Before ANY dispatch,
+    # the operator MUST create the `staging` environment with: at least one
+    # required reviewer, self-review prevention, a deployment-branch policy
+    # allowing only `main`, and admin bypass disabled. Without that, this label
+    # provides no gate — the manual `workflow_dispatch` trigger + the
+    # expected_version confirmation gate (below) are the source-level guards.
     environment: staging
 
     steps:
       - name: Fail closed if OIDC is unavailable
-        # Present iff the job has id-token: write and runs on GitHub Actions.
-        # No token can ever be minted locally → no trusted publish → abort.
-        if: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL == '' }}
+        # ACTIONS_ID_TOKEN_REQUEST_URL / _TOKEN are runner-provided process
+        # environment variables. They are NOT in GitHub's `env` expression
+        # context (that context only holds workflow/job/step-scope values), so
+        # a step-level `if: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL == '' }}` is
+        # ALWAYS true and would abort every run. Check both inside the shell,
+        # never printing either value.
+        shell: bash
         run: |
-          echo "::error::OIDC token request URL is not set — cannot use npm Trusted Publishing."
-          echo "Ensure the job grants id-token: write and runs on GitHub Actions. No npm token is used."
-          exit 1
+          set -euo pipefail
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ||
+                -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::OIDC token request environment is unavailable — cannot use npm Trusted Publishing."
+            echo "Ensure the job grants id-token: write and runs on GitHub Actions. No npm token is used."
+            exit 1
+          fi
+          echo "OIDC request environment present."
 
       - uses: actions/checkout@v6
 

@@ -44,6 +44,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11.6.2 (Trusted Publishing needs npm ≥ 11.5.1 / Node ≥ 22.14), Rust 1.97.0,
   wasm-pack 0.13.1. No floating `stable`/`latest` toolchain selectors.
 
+### Fixed — review r2 (PR #16)
+- OIDC preflight no longer aborts every run: the runner-provided
+  `ACTIONS_ID_TOKEN_REQUEST_*` variables are checked inside a bash step
+  (`set -euo pipefail`, both URL and token, neither printed), not via GitHub's
+  `env` expression context (which never holds runner process variables).
+- `dist/integrity.json` now covers **every shipped file except itself** —
+  including `package.json` and `LICENSE` (so exports/lifecycle/identity/license
+  changes are detected). The verifier (`scripts/verify-integrity.mjs`) now
+  fails on **missing, unexpected, or mismatched** payload files, comparing the
+  actual installed/extracted tree (not just the allowlist).
+- `repository.url` normalized to `git+https://github.com/cyberdione/aegis-vault.git`
+  (the canonical form npm rewrites during packing), so source == packed bytes.
+- `scripts/build-wasm.sh` header corrected: it is a contributor/CI build
+  script only; consumers never rebuild or invoke an install hook.
+- Docs reconcile the bootstrap reality: no published `latest` exists; the first
+  staging publication is locally authenticated and **has no provenance**;
+  steady-state OIDC provenance begins only after the package + trusted
+  publisher + `staging` environment exist. The `environment: staging` label is
+  documented as requiring operator-configured protection before any dispatch.
+
 ### Changed — release line and lockfile metadata
 - Advance the dev/release line to **0.4.1** (`package.json` + root
   `package-lock.json` metadata). The existing `v0.4.0` tag is unchanged and
