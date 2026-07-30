@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build the aegis-vault Rust crate to wasm via wasm-pack and drop the output
-# in ./pkg/ at the repo root. The pkg/ directory is gitignored — every
-# consumer rebuilds from source via this script (or, when consuming via git
-# URL `github:cyberdione/aegis-vault#vX.Y.Z`, via the npm postinstall hook
-# calling `npm run build:wasm`).
+# in ./pkg/ at the repo root. This is a CONTRIBUTOR / CI build script only — it
+# is NOT shipped to consumers (the npm package is prebuilt: dist/ and pkg/ are
+# packed, and there is no prepare/install hook). Consumers never run wasm-pack,
+# cargo, or capnproto.
 #
 # Used by:
-#   - Local dev: `bash scripts/build-wasm.sh`
-#   - npm consumers: triggered via `npm run build:wasm` from the repo root
-#   - CI: same, on every push / PR
+#   - Local dev / release prep: `npm run build:wasm` (from the repo root)
+#   - CI: the publish workflow runs it before `npm pack` to refresh the
+#     prebuilt pkg/ that ships in the tarball.
 
 set -euo pipefail
 

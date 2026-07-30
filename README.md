@@ -30,18 +30,77 @@ Aegis-vault fixes both:
 npm install @cyberdione/aegis-vault-web
 ```
 
-For local development against a sibling clone (no `file://` paths needed):
+The npm package ships **prebuilt** — compiled JavaScript (`dist/`) and the
+wasm-bindgen output (`pkg/`) are included in the tarball. Installing it does
+**not** compile Rust, run `wasm-pack`, `capnproto`, or `tsc`, and there is no
+`prepare`/install hook. Consumers never need a native toolchain.
+
+**Production (`latest`) does not exist yet.** There is no published `latest`
+dist-tag and no production release. A future production release requires a
+separately reviewed new version + protected `vX.Y.Z` tag; until then, install a
+staging prerelease for integration only.
+
+```jsonc
+// package.json — when a production release exists, pin exact, never a range:
+// "@cyberdione/aegis-vault-web": "0.4.0"
+// (no exact production version is published yet)
+```
 
 ```bash
-# Cargo override (if a Rust consumer ever wants the crate directly)
-[patch."https://github.com/cyberdione/aegis-vault"]
-aegis-vault = { path = "../aegis-vault/crates/aegis-vault" }
-
-# npm override
-npm link @cyberdione/aegis-vault-web
-# or in package.json:
-# "@cyberdione/aegis-vault-web": "github:cyberdione/aegis-vault#main"
+# Pre-release / integration consumption. A maintainer manually dispatches the
+# publish workflow against a reviewed commit, so each staging version maps to
+# one exact source commit. Do not use in production.
+npm install @cyberdione/aegis-vault-web@staging
 ```
+
+| Dist-tag | Status | Source | Provenance | Use |
+| --- | --- | --- | --- | --- |
+| `latest` | **not published** | (future) protected `vX.Y.Z` tag | (future) OIDC | production (pin exact, when it exists) |
+| `staging` — bootstrap | one-time | locally authenticated publish of the reviewed prerelease | **none** (local build) | integration only |
+| `staging` — steady-state | ongoing | manual `workflow_dispatch` from a reviewed `main` commit | OIDC `--provenance` | integration only |
+
+> Git installs (`github:cyberdione/aegis-vault#…`) are **not** a supported
+> consumer path: the published tarball is prebuilt, so the registry package is
+> the distribution channel. For local development against a sibling clone, use
+> `npm link` after running `npm run build` locally (which *does* need the Rust
+> + capnproto toolchain — see [Contributing](#contributing)).
+
+### Verifying a release
+
+> **Provenance caveat (bootstrap).** npm Sigstore provenance can only be
+> produced from a supported CI environment with a configured trusted publisher.
+> The **first** staging publication is a locally authenticated bootstrap and
+> **intentionally has no provenance**; steady-state OIDC provenance
+> (`--provenance` from `publish.yml`) begins only after the package exists on
+> the registry AND the npm trusted publisher + `staging` GitHub environment are
+> configured. The byte-level `dist/integrity.json` manifest below covers every
+> release from the first bootstrap onward.
+
+Every release carries integrity evidence; steady-state releases additionally
+carry provenance:
+
+1. **npm provenance** *(steady-state only — see caveat above)* — once OIDC
+   Trusted Publishing is configured, publishes run from CI with `--provenance`
+   (no stored token), attesting each tarball to its source commit and workflow
+   run via Sigstore. Verify with:
+   ```bash
+   npm audit signatures
+   npm view @cyberdione/aegis-vault-web@<version> --json   # dist.provenance field
+   ```
+2. **`dist/integrity.json`** — a SHA-256 manifest of every shipped file **except
+   the manifest itself** (including `package.json` and `LICENSE`). `scripts/` is
+   deliberately not shipped, so run the verifier from the matching reviewed
+   source checkout against the installed/extracted package. It fails on any
+   missing, unexpected, or mismatched payload file:
+   ```bash
+   # from a checkout of the source at the version you installed:
+   git clone https://github.com/cyberdione/aegis-vault && cd aegis-vault
+   git checkout <commit-for-the-installed-staging-version>
+   node scripts/verify-integrity.mjs /path/to/consumer/node_modules/@cyberdione/aegis-vault-web
+   # — or, against a freshly unpacked tarball:
+   npm pack @cyberdione/aegis-vault-web@<version>   # or use a local tgz
+   tar -xzf <tarball> -C /tmp/pkg && node scripts/verify-integrity.mjs /tmp/pkg/package
+   ```
 
 ## Quick start — vanilla widget (easiest)
 
@@ -315,20 +374,22 @@ React is not privileged in the architecture. Future Vue / Svelte / Solid adapter
 
 ## Build from source
 
+Consumers never need this — the npm package is prebuilt. This is for
+contributors cutting a release or developing the library. It requires Rust,
+`wasm-pack`, and `capnproto`.
+
 ```bash
 git clone https://github.com/cyberdione/aegis-vault
 cd aegis-vault
 
-# Build the Rust crate to wasm
-cd packages/aegis-vault-web
-npm install
-npm run build:wasm
-
-# Compile the TS shim
-npm run build:ts
+npm install            # dev deps only — no prepare hook, no toolchain run
+npm run build          # wasm-pack + tsc + integrity manifest → dist/ + pkg/
+npm run smoke          # prove the packed tarball needs no toolchain to install
 ```
 
-Or all at once: `npm run build`.
+`npm install` does **not** build (there is no `prepare` hook). You must run
+`npm run build` explicitly; the `prepack` guard refuses to `npm pack`/publish
+until `dist/` + `pkg/` + `dist/integrity.json` exist.
 
 Tests:
 
