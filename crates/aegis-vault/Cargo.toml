@@ -40,6 +40,14 @@ hmac           = "0.12"
 ed25519-dalek  = { version = "2", default-features = false, features = ["zeroize", "digest", "rand_core"] }
 x25519-dalek   = { version = "2", default-features = false, features = ["zeroize", "static_secrets"] }
 
+# Post-quantum signatures — ML-DSA-65 (FIPS 204) hybrid slot. The vault only
+# uses deterministic `from_seed` keygen + the deterministic `Signer` path, so
+# the default `getrandom`/`rand_core`/`pkcs8` features are disabled: there is
+# no RNG on this code path, and disabling defaults also sidesteps the
+# wasm32-unknown-unknown getrandom-0.4 backend requirement entirely. `alloc`
+# is kept so `SignatureEncoding::to_vec` is available.
+ml-dsa         = { version = "0.1.0-rc.11", default-features = false, features = ["alloc"] }
+
 [build-dependencies]
 capnpc         = "0.20"
 

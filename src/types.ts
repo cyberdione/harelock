@@ -89,6 +89,17 @@ export interface IdentityHandleClient {
   readonly pubkey: Uint8Array;
 
   /**
+   * ML-DSA-65 (FIPS 204, category 3) public key for this purpose — 1952 bytes.
+   *
+   * Cryptographically independent of the Ed25519 pubkey: each leg derives
+   * under its own algorithm label off the same root seed, so compromising one
+   * exposes nothing about the other. Cached at open time, always present.
+   * Supply this as the `pq_pubkey` argument to hyprstream's
+   * `JsSigner::new_hybrid`.
+   */
+  readonly pqPubkey: Uint8Array;
+
+  /**
    * Sign canonical bytes with the derived per-purpose Ed25519 key.
    *
    * The signature is raw Ed25519 over `canonicalBytes` — no prehash;
@@ -103,6 +114,16 @@ export interface IdentityHandleClient {
    * signed message (and signer pubkey) instead.
    */
   sign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
+
+  /**
+   * Sign canonical bytes with the derived per-purpose ML-DSA-65 key.
+   *
+   * Returns the 3309-byte FIPS 204 (deterministic) signature. Supply the
+   * returned promise as the `pq_sign_fn` callback to hyprstream's
+   * `JsSigner::new_hybrid`. Message-level domain separation is the caller's
+   * responsibility, exactly as for the classical `sign`.
+   */
+  pqSign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 
   /** Release the handle. After close, further sign()/pubkey access is undefined. */
   close(): Promise<void>;

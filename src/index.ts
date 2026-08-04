@@ -179,13 +179,16 @@ export function loadVaultWasm(wasmUrl?: string | URL): Promise<void> {
  */
 class InProcessIdentityHandle implements IdentityHandleClient {
   readonly pubkey: Uint8Array;
+  readonly pqPubkey: Uint8Array;
   private inner: WasmIdentityHandle | null;
 
   constructor(inner: WasmIdentityHandle) {
-    // Snapshot the pubkey synchronously at open time. The underlying wasm
-    // handle owns the derived signing key; pubkey is derived deterministically
-    // from the purpose + root seed and is stable for the lifetime of the key.
+    // Snapshot both pubkeys synchronously at open time. The underlying wasm
+    // handle owns the derived signing keys; pubkeys are derived
+    // deterministically from the purpose + root seed and are stable for the
+    // lifetime of the key.
     this.pubkey = inner.pubkey();
+    this.pqPubkey = inner.pqPubkey();
     this.inner = inner;
   }
 
@@ -198,6 +201,17 @@ class InProcessIdentityHandle implements IdentityHandleClient {
       throw new Error('IdentityHandle is closed');
     }
     return this.inner.sign(canonicalBytes);
+  }
+
+  /**
+   * Sign canonical bytes with the per-purpose ML-DSA-65 key, returning the
+   * 3309-byte FIPS 204 signature. Async per the forward-compat contract.
+   */
+  async pqSign(canonicalBytes: Uint8Array): Promise<Uint8Array> {
+    if (!this.inner) {
+      throw new Error('IdentityHandle is closed');
+    }
+    return this.inner.pqSign(canonicalBytes);
   }
 
   /**

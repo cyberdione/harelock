@@ -416,6 +416,16 @@ impl IdentityHandle {
         self.inner.pubkey().to_vec()
     }
 
+    /// ML-DSA-65 public key for this purpose (1952 bytes, FIPS 204 encoded).
+    ///
+    /// Cryptographically independent of the Ed25519 pubkey — each leg derives
+    /// under its own algorithm label. Supply this as the `pq_pubkey` argument
+    /// to hyprstream's `JsSigner::new_hybrid`.
+    #[wasm_bindgen(js_name = pqPubkey)]
+    pub fn pq_pubkey(&self) -> Vec<u8> {
+        self.inner.pq_pubkey().to_vec()
+    }
+
     /// Sign canonical bytes with the derived per-purpose Ed25519 key.
     ///
     /// The signature is raw Ed25519 over `canonical_bytes` — no prehash;
@@ -430,6 +440,17 @@ impl IdentityHandle {
     #[wasm_bindgen]
     pub fn sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
         self.inner.sign(canonical_bytes).to_vec()
+    }
+
+    /// Sign canonical bytes with the derived per-purpose ML-DSA-65 key.
+    ///
+    /// Returns the 3309-byte FIPS 204 (deterministic) signature. Supply the
+    /// resulting `Promise<Uint8Array>` as the `pq_sign_fn` argument to
+    /// hyprstream's `JsSigner::new_hybrid`. As with `sign`, message-level
+    /// domain separation is the caller's responsibility.
+    #[wasm_bindgen(js_name = pqSign)]
+    pub fn pq_sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
+        self.inner.pq_sign(canonical_bytes).to_vec()
     }
 
     /// Drop the handle, zeroizing the derived key. Equivalent to letting
