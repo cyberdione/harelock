@@ -17,7 +17,7 @@
 //!   project's derivation constants, and consumers must treat vault pubkeys
 //!   as opaque rather than re-deriving them.
 //! - The **algorithm label** in the info binds the signature algorithm into
-//!   the derivation, keeping the scheme algorithm-agile: a future ML-DSA-65
+//!   the derivation, keeping the scheme algorithm-agile: the ML-DSA-65
 //!   hybrid slot derives under `"ml-dsa-65\0" || purpose` and is
 //!   cryptographically independent of the Ed25519 key for the same purpose.
 //! - Purposes are validated at the boundary: non-empty, ≤255 bytes, no NUL
@@ -70,10 +70,9 @@ const MLDSA65_INFO_PREFIX: &[u8] = b"ml-dsa-65\0";
 
 /// Contract for algorithm-label constants: exactly one NUL, as the final
 /// byte. This — together with the NUL ban on purposes — is what makes
-/// `label || purpose` injective. Every new label (e.g. a future
-/// `b"ml-dsa-65\0"`) must be registered in the compile-time assertion below;
-/// a label with an interior NUL or a missing terminator would silently
-/// break injectivity.
+/// `label || purpose` injective. Every label (e.g. `b"ml-dsa-65\0"`) must
+/// be registered in the compile-time assertion below; a label with an
+/// interior NUL or a missing terminator would silently break injectivity.
 const fn is_valid_alg_label(label: &[u8]) -> bool {
     if label.is_empty() {
         return false;
@@ -141,13 +140,20 @@ fn is_reserved_purpose(purpose: &str) -> bool {
 /// ML-DSA-65 post-quantum signing key, both derived from the same vault root
 /// seed under their own algorithm labels.
 ///
-/// Both secret forms zeroize on drop with the same hygiene: the Ed25519 key
-/// via ed25519-dalek's `zeroize` feature, and the ML-DSA-65 key — held as a
-/// 32-byte seed plus the lazily materialized expanded key — via `Zeroizing`
-/// and ml-dsa's `ZeroizeOnDrop`. The ML-DSA-65 keypair is only constructed
-/// when a PQ accessor is first called, so consumers that never ask for PQ
-/// pay only a single HKDF-SHA256 on derive; the expensive ML-DSA keygen
-/// never runs for them.
+/// The long-lived secret copies zeroize on drop: the Ed25519 seed via
+/// ed25519-dalek's `zeroize` feature, the PQ seed via its `Zeroizing`
+/// wrapper, and the lazily materialized ml-dsa `SigningKey` via its own
+/// `ZeroizeOnDrop`. The PQ dependency does **not** wipe the *transient*
+/// keygen intermediates that `SigningKey::from_seed` produces internally
+/// (the SHAKE absorb state and the `rhop`/`K` values the private
+/// polynomials expand from) — that is the same class of exposure the
+/// classical path already accepts inside ed25519-dalek's `from_bytes`,
+/// and there is no memory-disclosure primitive in the browser threat
+/// model to exploit it. See THREATMODEL.md.
+///
+/// The ML-DSA-65 keypair is only constructed when a PQ accessor is first
+/// called, so consumers that never ask for PQ pay only a single
+/// HKDF-SHA256 on derive; the expensive ML-DSA keygen never runs for them.
 pub struct PurposeIdentity {
     purpose: String,
     signing_key: SigningKey,
@@ -243,7 +249,12 @@ impl PurposeIdentity {
         self.pq_signing_key.get_or_init(|| {
             let mut seed = MlDsaSeed::default();
             seed.as_mut_slice().copy_from_slice(self.pq_seed.as_ref());
-            MlDsaSigningKey::<MlDsa65>::from_seed(&seed)
+            let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed);
+            // Wipe the transient local copy of the PQ seed; the durable copy
+            // lives in `pq_seed`, which zeroizes on drop. `Seed: Zeroize` is
+            // available under ml-dsa's `zeroize` feature.
+            seed.zeroize();
+            sk
         })
     }
 
@@ -253,10 +264,12 @@ impl PurposeIdentity {
     /// keypairs derive under different HKDF info labels. Intended to be
     /// supplied to a verifier as the post-quantum half of a hybrid pair.
     pub fn pq_pubkey(&self) -> [u8; MLDSA65_PK_LEN] {
-        let enc = self.pq_key().expanded_key().verifying_key().encode();
-        let mut out = [0u8; MLDSA65_PK_LEN];
-        out.copy_from_slice(enc.as_slice());
-        out
+        // `SigningKey::as_ref()` reads the verifying key precomputed at
+        // construction (stable `AsRef` surface), avoiding a per-call
+        // matrix recompute. The encoded key is exactly `MLDSA65_PK_LEN`:
+        // `Array` → `[u8; N]` is a length-checked `From`, so a wrong
+        // constant would be a compile error here, not a runtime panic.
+        self.pq_key().as_ref().encode().into()
     }
 
     /// Sign canonical bytes with the derived ML-DSA-65 key.
@@ -267,15 +280,15 @@ impl PurposeIdentity {
     /// message-level domain separation is the caller's responsibility: frame
     /// or tag the bytes before signing.
     pub fn pq_sign(&self, canonical_bytes: &[u8]) -> Result<[u8; MLDSA65_SIG_LEN], VaultError> {
-        let sig = self
-            .pq_key()
-            .expanded_key()
-            .sign_deterministic(canonical_bytes, &[])
+        // The deterministic `Signer::try_sign` path is exactly
+        // `raw_sign_deterministic(msg, &[])` — the stable trait surface
+        // rather than the dependency's `#[doc(hidden)]` helper. The encoded
+        // signature is exactly `MLDSA65_SIG_LEN` (length-checked `From`, as
+        // in `pq_pubkey`), so no runtime length panic can reach the wasm
+        // boundary on an upstream encoding change.
+        let sig = ml_dsa::Signer::try_sign(self.pq_key(), canonical_bytes)
             .map_err(|_| VaultError::Internal("ml-dsa-65 sign failed"))?;
-        let enc = sig.encode();
-        let mut out = [0u8; MLDSA65_SIG_LEN];
-        out.copy_from_slice(enc.as_slice());
-        Ok(out)
+        Ok(sig.encode().into())
     }
 }
 
@@ -286,10 +299,12 @@ impl Drop for PurposeIdentity {
         // explicitly wipe our purpose string copy too. The string itself
         // is not secret but we wipe to keep heap hygiene predictable.
         //
-        // The PQ secrets self-wipe via their own Drop impls and need no help
-        // here: `pq_seed` is `Zeroizing` (wipes on drop) and `pq_signing_key`
-        // holds an ml-dsa `SigningKey`, which implements `ZeroizeOnDrop` under
-        // the `zeroize` feature — the same hygiene the Ed25519 key gets.
+        // The durable PQ secret copies self-wipe via their own Drop impls:
+        // `pq_seed` is `Zeroizing` and `pq_signing_key` holds an ml-dsa
+        // `SigningKey` whose stored fields are wiped by its `ZeroizeOnDrop`
+        // under the `zeroize` feature. The dependency does not wipe the
+        // transient `from_seed` intermediates (see the struct doc) — out of
+        // our reach here.
         self.purpose.zeroize();
     }
 }
@@ -510,7 +525,7 @@ mod tests {
         let mut s = MlDsaSeed::default();
         s.as_mut_slice().copy_from_slice(&*pq_seed);
         let ref_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&s);
-        let ref_vk = ref_sk.expanded_key().verifying_key();
+        let ref_vk = ref_sk.as_ref();
 
         // Exported pubkey matches the independently constructed keypair.
         assert_eq!(&pk[..], ref_vk.encode().as_slice());
@@ -518,7 +533,7 @@ mod tests {
         // Deterministic signing matches the reference key exactly.
         let msg = b"hybrid envelope canonical bytes";
         let sig = id.pq_sign(msg).unwrap();
-        let ref_sig = ref_sk.expanded_key().sign_deterministic(msg, &[]).unwrap();
+        let ref_sig = ml_dsa::Signer::try_sign(&ref_sk, msg).unwrap();
         assert_eq!(&sig[..], ref_sig.encode().as_slice());
 
         // The exported signature verifies under the pubkey.

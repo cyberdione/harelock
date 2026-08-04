@@ -115,8 +115,12 @@ export interface IdentityHandleClient {
    * under its own algorithm label and cryptographically independent of the
    * Ed25519 `pubkey`. Supply this as the post-quantum half of a hybrid
    * signer pair (e.g. hyprstream's `pq_pubkey`). Materialized on first call.
+   *
+   * Optional on the interface so external implementers (custom transports,
+   * test doubles, the future iframe-host shim) that do not carry the PQ leg
+   * still satisfy it; the in-process backend always provides it.
    */
-  pqPubkey(): Promise<Uint8Array>;
+  pqPubkey?(): Promise<Uint8Array>;
 
   /**
    * Sign canonical bytes with the derived per-purpose ML-DSA-65 key.
@@ -126,8 +130,10 @@ export interface IdentityHandleClient {
    * canonicalBytes)` directly. Within a purpose, message-level domain
    * separation is the caller's responsibility: frame or tag the bytes
    * before signing.
+   *
+   * Optional for the same reason as `pqPubkey` — see that accessor's note.
    */
-  pqSign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
+  pqSign?(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 
   /** Release the handle. After close, further sign()/pubkey access is undefined. */
   close(): Promise<void>;

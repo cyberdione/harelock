@@ -79,10 +79,12 @@ The vault's at-rest and KDF surfaces are already post-quantum safe: AES-256-GCM,
 
 The quantum-exposed surfaces are the asymmetric ones:
 
-- **Per-purpose Ed25519 signing identities.** Signatures made today are forgeable by a future CRQC-holder; long-lived identity bindings (the key-manager profile) are where this matters. Direction: **PQ/T hybrid per-purpose slots** — Ed25519 **and** ML-DSA-65 (FIPS 204) derived independently for the same purpose, dual-signed, with verifier policy deciding enforcement per identity (conservative hybrid: classical floor, PQ enforced where the peer is known-capable — never silent downgrade for an identity that has advertised PQ). The v0.4 derivation is already algorithm-agile for this: the algorithm label is bound into the HKDF info (`"ed25519\0" || purpose` today, `"ml-dsa-65\0" || purpose` for the hybrid slot), so adding ML-DSA changes no existing keys.
+- **Per-purpose Ed25519 signing identities.** Signatures made today are forgeable by a future CRQC-holder; long-lived identity bindings (the key-manager profile) are where this matters. Direction: **PQ/T hybrid per-purpose slots** — Ed25519 **and** ML-DSA-65 (FIPS 204) derived independently for the same purpose, dual-signed, with verifier policy deciding enforcement per identity (conservative hybrid: classical floor, PQ enforced where the peer is known-capable — never silent downgrade for an identity that has advertised PQ). The v0.4 derivation is already algorithm-agile for this: the algorithm label is bound into the HKDF info (`"ed25519\0" || purpose` for the classical leg, `"ml-dsa-65\0" || purpose` for the hybrid leg), so adding ML-DSA changes no existing keys. As of v0.5 the ML-DSA-65 leg is implemented and exposed (`pqPubkey`/`pqSign`); the PQ private key is derived from the same vault seed and never leaves Rust, with the same `close()`-driven wipe as the classical key.
 - **The reserved X25519 ECDH slot** (capability export / vault transfer, not yet exposed). When it ships it must ship hybrid from day one: ML-KEM-768 + X25519 KEM combination, never bare X25519 — export blobs are exactly the harvest-now-decrypt-later artifact.
 
 The vault deliberately does **not** copy another project's derivation constants or key-management conventions (it interoperates at the signature/pubkey level, not the derivation level); its PQ mechanisms follow the IETF PQUIP-tracked hybrid guidance rather than any single consumer's scheme.
+
+> **PQ leg implementation posture.** The ML-DSA-65 leg uses the `ml-dsa` crate (pure-Rust FIPS 204). That implementation **has never been independently audited** (per its upstream README); no audited pure-Rust FIPS-204 ML-DSA implementation exists at this writing. Shipping it is a deliberate decision to close the hybrid-RPC dependency now rather than wait for an audited implementation, accepting the implementation-risk surface in exchange for the PQ signature being present at all. The crate is pinned (`=0.1.1`) and `Cargo.lock` is committed so the exact dependency graph is reproducible per build of the shipped WASM; a `cargo-deny` CI job guards advisories. This is a known, written-down posture — not a silent inheritance. The classical Ed25519 leg remains the verification floor for any identity that has not advertised PQ capability, so an ML-DSA implementation defect alone cannot forge a signature against a classical-only verifier.
 
 ## Not protected against
 
@@ -177,7 +179,7 @@ For audit and external review, here are the locked v0.4 parameters:
 | Symmetric AEAD | AES-256-GCM | 96-bit IV (random per write), 128-bit tag |
 | MAC (passphrase × WebAuthn combine) | HMAC-SHA256 | RFC 2104 |
 | Signature | Ed25519 (RFC 8032) | dalek implementation, raw signing over canonical bytes (no prehash) |
-| Signature (planned hybrid slot) | ML-DSA-65 (FIPS 204) + Ed25519 dual-sign | derives under `"ml-dsa-65\0" \|\| purpose`; not in v0.4 |
+| Signature (hybrid PQ leg) | ML-DSA-65 (FIPS 204) + Ed25519 dual-sign | derives under `"ml-dsa-65\0" \|\| purpose`; deterministic signing, empty context; unaudited `ml-dsa` impl — see PQ posture note |
 | ECDH (reserved, not exposed) | X25519 — must ship hybrid with ML-KEM-768 (FIPS 203) | dalek implementation |
 | RNG | `crypto.getRandomValues` via `getrandom` crate | platform browser RNG |
 

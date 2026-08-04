@@ -42,7 +42,10 @@ x25519-dalek   = { version = "2", default-features = false, features = ["zeroize
 
 # Post-quantum signatures (hybrid slot). Pure-Rust FIPS-204 ML-DSA. Only the
 # deterministic signing path is used (no RNG), so getrandom is disabled.
-ml-dsa         = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+# Pinned exactly and recorded in Cargo.lock: the shipped WASM is built from
+# this locked dependency graph, so the signing primitive must not float across
+# a caret range on an unaudited implementation.
+ml-dsa         = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 
 [build-dependencies]
 capnpc         = "0.20"
