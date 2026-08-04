@@ -94,7 +94,10 @@ jobs:
       - name: cargo deny check
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --workspace check
+          # `command` defaults to `check`; pass no extra arguments — the
+          # action appends the command itself, so `arguments` must not repeat
+          # it (and multi-word argument values are passed as a single token).
+          command: check
 
   typescript:
     name: typescript (tsc)
