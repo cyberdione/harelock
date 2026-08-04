@@ -88,8 +88,39 @@ const fn is_valid_alg_label(label: &[u8]) -> bool {
     }
     nuls == 1 && label[label.len() - 1] == 0
 }
+
+/// Pairwise distinguishability of two algorithm labels: both must be
+/// well-formed (single trailing NUL) and neither may be a prefix of the
+/// other. With NUL-free purposes this is the necessary and sufficient
+/// condition for the label set to keep `label || purpose` injective — a
+/// collision `A||p == B||q` is only possible when one label is a prefix of
+/// the other (the suffix of the longer label is then absorbed into the
+/// purpose). For two distinct well-formed labels this also rules out the
+/// degenerate case of registering the same label twice.
+const fn labels_injective(a: &[u8], b: &[u8]) -> bool {
+    if !is_valid_alg_label(a) || !is_valid_alg_label(b) {
+        return false;
+    }
+    let len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0;
+    while i < len {
+        if a[i] != b[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Every algorithm label is registered here. This is the compile-time gate the
+// `is_valid_alg_label` doc refers to: a malformed label (interior/missing
+// NUL) fails the build, and the pairwise assertion fails the build if a new
+// label collides with (is a prefix of, or equals) an existing one. Either
+// would silently break `label || purpose` injectivity; a failing build is the
+// correct response.
 const _: () = assert!(is_valid_alg_label(ED25519_INFO_PREFIX));
 const _: () = assert!(is_valid_alg_label(MLDSA65_INFO_PREFIX));
+const _: () = assert!(labels_injective(ED25519_INFO_PREFIX, MLDSA65_INFO_PREFIX));
 
 /// Purpose prefix reserved for the vault's internal derivations.
 /// Matched case-insensitively after stripping leading ASCII whitespace —
@@ -277,6 +308,25 @@ pub fn verify_purpose(
         return false;
     };
     let sig = Signature::from_bytes(signature);
+    vk.verify(canonical_bytes, &sig).is_ok()
+}
+
+/// Verify an ML-DSA-65 signature produced by `PurposeIdentity::pq_sign`.
+///
+/// `pubkey` is the 1952-byte FIPS 204 encoded verifying key, `signature` is
+/// the 3309-byte encoded signature. Deterministic signing path, no prehash.
+#[cfg(test)]
+pub fn verify_pq(pubkey: &[u8], canonical_bytes: &[u8], signature: &[u8]) -> bool {
+    use ml_dsa::{
+        EncodedVerifyingKey, MlDsa65, Signature as MlDsaSignature, Verifier, VerifyingKey,
+    };
+    let Ok(encoded) = EncodedVerifyingKey::<MlDsa65>::try_from(pubkey) else {
+        return false;
+    };
+    let vk = VerifyingKey::<MlDsa65>::decode(&encoded);
+    let Ok(sig) = MlDsaSignature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
     vk.verify(canonical_bytes, &sig).is_ok()
 }
 
@@ -509,5 +559,34 @@ mod tests {
             msg,
             &other_sig
         ));
+    }
+
+    #[test]
+    fn pq_sign_verifies_via_exported_pubkey() {
+        // Consumer-path verification: reconstruct the verifying key from the
+        // exported pubkey bytes and confirm the exported signature validates.
+        let seed = [0x5a; 32];
+        let id = PurposeIdentity::derive(&seed, "verify-pq-purpose").unwrap();
+        let msg = b"canonical bytes";
+        let sig = id.pq_sign(msg).unwrap();
+        assert!(verify_pq(&id.pq_pubkey(), msg, &sig));
+        // A different message does not verify.
+        assert!(!verify_pq(&id.pq_pubkey(), b"wrong message", &sig));
+    }
+
+    #[test]
+    fn pq_cross_purpose_signature_does_not_verify() {
+        // Cross-purpose protection for the PQ leg: a signature made under one
+        // purpose must NOT verify under another purpose's PQ pubkey, because
+        // HKDF derives a different ML-DSA-65 seed per purpose. This mirrors
+        // the classical cross-purpose guarantee.
+        let seed = [0x55; 32];
+        let id_a = PurposeIdentity::derive(&seed, "purpose-a").unwrap();
+        let id_b = PurposeIdentity::derive(&seed, "purpose-b").unwrap();
+        let msg = b"identical bytes";
+        let sig_a = id_a.pq_sign(msg).unwrap();
+        assert!(!verify_pq(&id_b.pq_pubkey(), msg, &sig_a));
+        // Different purposes also yield different PQ pubkeys.
+        assert_ne!(id_a.pq_pubkey(), id_b.pq_pubkey());
     }
 }
