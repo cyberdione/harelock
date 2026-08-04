@@ -77,6 +77,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `"prepare": "npm run build"` from package.json (replaced by
   `"prepublishOnly"` for publish-time builds).
 
+### Added — ML-DSA-65 hybrid identity slot
+- `PurposeIdentity` now also derives an **ML-DSA-65 (FIPS 204)** keypair per purpose, under its own HKDF info label (`"ml-dsa-65\0" || purpose`), cryptographically independent of the Ed25519 key for the same purpose. `pqPubkey()` returns the 1952-byte encoded verifying key; `pqSign()` returns a fixed 3309-byte deterministic signature (empty context, no prehash). Both are exposed on the identity handle (`identityOpen`) and on the `IdentityHandleClient` interface — as **optional** members so existing external implementers keep compiling.
+- Pairwise compile-time injectivity guard: the `ml-dsa-65\0` label is registered in the existing `is_valid_alg_label` assertion plus a new `labels_injective(ED25519, MLDSA65)` const assertion, so a prefix collision between labels is a build error.
+
+### Changed — PQ review fixes (supply-chain / build posture)
+- **MSRV bumped to Rust 1.85** (`ml-dsa` is edition 2024). A new `msrv` CI job pinned to 1.85 (native + wasm32 `cargo check`) enforces the floor rather than asserting it. The shipped package is prebuilt (consumers never compile Rust), but the declared MSRV must still be true for source / git-URL builds and the CI build.
+- `Cargo.lock` is committed and `ml-dsa` is pinned to `=0.1.1` so the prebuilt WASM is built from a locked, reproducible dependency graph; a `cargo-deny` CI job guards advisories / yanked crates / licenses / sources. (This governs the build that produces the shipped WASM — `Cargo.lock` is not in the npm tarball's `files` allowlist.)
+- The PQ signing path now uses the dependency's stable trait surface (`Signer::try_sign`, `AsRef<VerifyingKey>`) rather than its only `#[doc(hidden)]` method; the per-call verifying-key recompute is removed; encoded outputs use compile-time length-checked `Array → [u8; N]` conversions (a wrong length constant is a build error, not a runtime panic).
+- `pq_key()` wipes its transient local seed copy, and the `PurposeIdentity` doc states the zeroization guarantee precisely: the long-lived copies wipe on drop; the PQ dependency does not wipe its transient `from_seed` intermediates (same exposure class the classical Ed25519 path already accepts). See THREATMODEL.md.
+
+### Security posture — PQ leg
+- The PQ leg rests on `ml-dsa` 0.1.1, which the upstream README states **has never been independently audited**. This is a deliberate posture decision (no audited pure-Rust FIPS-204 ML-DSA implementation exists yet), recorded in THREATMODEL.md rather than inherited silently.
+
 ## [0.4.0] — 2026-07-02
 
 ### Changed — page API strings → bytes (breaking)

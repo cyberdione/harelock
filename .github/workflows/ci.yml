@@ -51,6 +51,54 @@ jobs:
           path: pkg/
           retention-days: 7
 
+  msrv:
+    # Enforces the declared `rust-version` floor (Cargo.toml) rather than
+    # merely asserting it. ml-dsa is edition 2024 (requires rustc >= 1.85).
+    # The shipped npm package is prebuilt (consumers never compile Rust), but
+    # the declared MSRV must still be true for the CI build, source consumers,
+    # and git-URL installs that build from source. `cargo check` (no
+    # `-D warnings`) at the floor proves the tree compiles; the lint gate
+    # itself runs on stable in the `rust` job.
+    name: rust (msrv 1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install capnproto
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto
+
+      - name: Install Rust 1.85 (declared MSRV)
+        uses: dtolnay/rust-toolchain@1.85
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (native, at MSRV)
+        run: cargo check --workspace --all-targets
+
+      - name: cargo check (wasm, at MSRV)
+        run: cargo check -p aegis-vault --target wasm32-unknown-unknown
+
+  supply-chain:
+    # Reproducible-build / supply-chain gate. Cargo.lock is committed (this
+    # package ships a compiled deliverable), ml-dsa is pinned, and this job
+    # fails the build on any new RUSTSEC advisory, yanked crate, disallowed
+    # license, or unapproved registry source.
+    name: supply-chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          # `command` defaults to `check`; pass no extra arguments — the
+          # action appends the command itself, so `arguments` must not repeat
+          # it (and multi-word argument values are passed as a single token).
+          command: check
+
   typescript:
     name: typescript (tsc)
     runs-on: ubuntu-latest

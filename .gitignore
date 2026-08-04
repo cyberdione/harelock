@@ -1,7 +1,10 @@
 # Rust
 target/
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock IS committed: the npm package ships prebuilt WASM built from
+# this locked dependency graph, so the build (incl. the unaudited PQ signing
+# primitive) is reproducible. Cargo.lock is not in the npm tarball's `files`
+# allowlist; it governs the repo/CI build that produces the shipped artifact.
 
 # Wasm-pack output (rebuilt by every consumer via `prepare` hook; never committed)
 /pkg/

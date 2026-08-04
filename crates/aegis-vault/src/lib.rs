@@ -395,13 +395,17 @@ impl CapabilityBundle {
 // IdentityHandle
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Opaque handle to a per-purpose Ed25519 identity.
+/// Opaque handle to a per-purpose identity: a classical Ed25519 signing key
+/// plus an ML-DSA-65 post-quantum signing key, both derived from the same
+/// vault root seed under their own algorithm labels.
 ///
-/// The handle owns its own derived signing key (zeroized on drop). It does
+/// The handle owns its own derived keys (zeroized on drop). It does
 /// **not** hold a reference to the parent `Vault`, so JS can keep a handle
 /// alive across multiple sign operations without re-deriving each time.
 /// Locking the parent vault does not invalidate outstanding handles —
-/// callers should drop their handles explicitly when finished.
+/// callers should drop their handles explicitly when finished. The ML-DSA-65
+/// key is materialized lazily on first PQ use, so handles that only sign
+/// classically never pay the PQ keygen cost.
 #[wasm_bindgen]
 pub struct IdentityHandle {
     inner: PurposeIdentity,
@@ -430,6 +434,33 @@ impl IdentityHandle {
     #[wasm_bindgen]
     pub fn sign(&self, canonical_bytes: &[u8]) -> Vec<u8> {
         self.inner.sign(canonical_bytes).to_vec()
+    }
+
+    /// 1952-byte ML-DSA-65 (FIPS 204) public key for this purpose, derived
+    /// from the same seed under its own algorithm label — cryptographically
+    /// independent of the Ed25519 `pubkey`. Intended to be supplied as the
+    /// post-quantum half of a hybrid signer pair.
+    #[wasm_bindgen(js_name = pqPubkey)]
+    pub fn pq_pubkey(&self) -> Vec<u8> {
+        self.inner.pq_pubkey().to_vec()
+    }
+
+    /// Sign canonical bytes with the derived per-purpose ML-DSA-65 key.
+    ///
+    /// Uses deterministic ML-DSA signing (empty context, no prehash) and
+    /// returns a fixed 3309-byte FIPS 204 signature. Verifiers check
+    /// `ML-DSA-65(pqPubkey, canonical_bytes)` directly. As with `sign`,
+    /// message-level domain separation is the caller's responsibility.
+    ///
+    /// The ML-DSA-65 keypair is materialized on first PQ use (here or
+    /// `pqPubkey`); consumers that only call the classical `sign`/`pubkey`
+    /// never pay the ML-DSA keygen cost.
+    #[wasm_bindgen(js_name = pqSign)]
+    pub fn pq_sign(&self, canonical_bytes: &[u8]) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .pq_sign(canonical_bytes)
+            .map(|sig| sig.to_vec())
+            .map_err(JsError::from)
     }
 
     /// Drop the handle, zeroizing the derived key. Equivalent to letting

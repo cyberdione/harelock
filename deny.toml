@@ -1,0 +1,44 @@
+# cargo-deny configuration.
+#
+# The npm package ships prebuilt WASM built from this locked dependency graph,
+# so the dependency graph is effectively part of the shipped artifact. Cargo.lock
+# pins the exact graph; this file is the supply-chain gate over it.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# The tree is pinned by Cargo.lock; we care about RUSTSEC vulnerabilities and
+# yanked crates, not the "unmaintained" heuristic (which is noisy and not a
+# defect on its own).
+unmaintained = "none"
+yanked = "deny"
+# Pre-existing, unrelated to the PQ/identity surface: capnp 0.20 (page
+# storage, chosen in v0.4.0) carries an unsound-API advisory fixed only in
+# the 0.24 line, which is a breaking codegen jump. Accepted here as deferred
+# risk and tracked for a separate capnp 0.20 → 0.24 upgrade; this gate still
+# fails the build on any NEW advisory (including any future one against the
+# PQ signing primitive).
+ignore = ["RUSTSEC-2025-0143"]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Multiple-version duplicates are common in a RustCrypto/wasm-bindgen tree and
+# are not a supply-chain defect; the lock pins the exact set.
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
