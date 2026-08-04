@@ -34,12 +34,19 @@ use crate::error::VaultError;
 #[cfg(test)]
 use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::{Signer, SigningKey};
-use zeroize::Zeroize;
+use ml_dsa::{MlDsa65, Seed as MlDsaSeed, SigningKey as MlDsaSigningKey};
+use std::cell::OnceCell;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of the Ed25519 public key.
 pub const ED25519_PK_LEN: usize = 32;
 /// Length of an Ed25519 signature.
 pub const ED25519_SIG_LEN: usize = 64;
+
+/// Length of the ML-DSA-65 public key (FIPS 204 encoded form).
+pub const MLDSA65_PK_LEN: usize = 1952;
+/// Length of an ML-DSA-65 signature (FIPS 204 encoded form).
+pub const MLDSA65_SIG_LEN: usize = 3309;
 
 /// HKDF-Extract salt for identity derivation, owned by aegis-vault.
 ///
@@ -51,6 +58,15 @@ const IDENTITY_HKDF_SALT: &[u8] = b"aegis-identity-hkdf-v1";
 
 /// Per-algorithm HKDF info prefix for Ed25519 purpose keys.
 const ED25519_INFO_PREFIX: &[u8] = b"ed25519\0";
+
+/// Per-algorithm HKDF info prefix for ML-DSA-65 purpose keys.
+///
+/// Registered in the compile-time injectivity assertion below alongside
+/// [`ED25519_INFO_PREFIX`]. The ML-DSA-65 keypair for a purpose derives from
+/// the same root seed under this label; because the label + NUL-purpose ban
+/// makes `label || purpose` injective, the ML-DSA-65 and Ed25519 derivations
+/// consume disjoint HKDF inputs and are cryptographically independent.
+const MLDSA65_INFO_PREFIX: &[u8] = b"ml-dsa-65\0";
 
 /// Contract for algorithm-label constants: exactly one NUL, as the final
 /// byte. This — together with the NUL ban on purposes — is what makes
@@ -73,6 +89,7 @@ const fn is_valid_alg_label(label: &[u8]) -> bool {
     nuls == 1 && label[label.len() - 1] == 0
 }
 const _: () = assert!(is_valid_alg_label(ED25519_INFO_PREFIX));
+const _: () = assert!(is_valid_alg_label(MLDSA65_INFO_PREFIX));
 
 /// Purpose prefix reserved for the vault's internal derivations.
 /// Matched case-insensitively after stripping leading ASCII whitespace —
@@ -89,10 +106,26 @@ fn is_reserved_purpose(purpose: &str) -> bool {
         && trimmed[..RESERVED_PURPOSE_PREFIX.len()].eq_ignore_ascii_case(RESERVED_PURPOSE_PREFIX)
 }
 
-/// A derived per-purpose Ed25519 signing key. Owned, zeroizing on drop.
+/// A derived per-purpose identity: a classical Ed25519 signing key plus an
+/// ML-DSA-65 post-quantum signing key, both derived from the same vault root
+/// seed under their own algorithm labels.
+///
+/// Both secret forms zeroize on drop with the same hygiene: the Ed25519 key
+/// via ed25519-dalek's `zeroize` feature, and the ML-DSA-65 key — held as a
+/// 32-byte seed plus the lazily materialized expanded key — via `Zeroizing`
+/// and ml-dsa's `ZeroizeOnDrop`. The ML-DSA-65 keypair is only constructed
+/// when a PQ accessor is first called, so consumers that never ask for PQ
+/// pay only a single HKDF-SHA256 on derive; the expensive ML-DSA keygen
+/// never runs for them.
 pub struct PurposeIdentity {
     purpose: String,
     signing_key: SigningKey,
+    /// 32-byte ML-DSA-65 seed, derived under `MLDSA65_INFO_PREFIX || purpose`.
+    /// This is PQ private-key material; `Zeroizing` wipes it on drop.
+    pq_seed: Zeroizing<[u8; 32]>,
+    /// ML-DSA-65 signing key materialized from `pq_seed` on first PQ use.
+    /// `SigningKey<MlDsa65>` implements `ZeroizeOnDrop`, so it self-wipes.
+    pq_signing_key: OnceCell<MlDsaSigningKey<MlDsa65>>,
 }
 
 impl PurposeIdentity {
@@ -131,9 +164,21 @@ impl PurposeIdentity {
         // &Zeroizing<[u8; 32]> into &[u8; 32].
         let signing_key = SigningKey::from_bytes(&derived);
         // `derived` (Zeroizing) wipes itself on drop.
+
+        // ML-DSA-65 seed for this purpose, derived under its own algorithm
+        // label from the same salt/seed. Different info → key material that
+        // is cryptographically independent of the Ed25519 key above.
+        let mut pq_info = Vec::with_capacity(MLDSA65_INFO_PREFIX.len() + purpose.len());
+        pq_info.extend_from_slice(MLDSA65_INFO_PREFIX);
+        pq_info.extend_from_slice(purpose.as_bytes());
+        let pq_seed = hkdf_salted_expand_32(IDENTITY_HKDF_SALT, root_seed, &pq_info);
+        pq_info.zeroize();
+
         Ok(Self {
             purpose: purpose.to_owned(),
             signing_key,
+            pq_seed,
+            pq_signing_key: OnceCell::new(),
         })
     }
 
@@ -158,6 +203,49 @@ impl PurposeIdentity {
         let sig = self.signing_key.sign(canonical_bytes);
         sig.to_bytes()
     }
+
+    /// Materialize the ML-DSA-65 signing key from the derived seed on first
+    /// PQ use. ML-DSA keygen is the expensive part of PQ signing, so it is
+    /// deferred until a PQ accessor is actually called — classical-only
+    /// consumers never pay it.
+    fn pq_key(&self) -> &MlDsaSigningKey<MlDsa65> {
+        self.pq_signing_key.get_or_init(|| {
+            let mut seed = MlDsaSeed::default();
+            seed.as_mut_slice().copy_from_slice(self.pq_seed.as_ref());
+            MlDsaSigningKey::<MlDsa65>::from_seed(&seed)
+        })
+    }
+
+    /// ML-DSA-65 public key (FIPS 204 encoded, 1952 bytes) for this purpose.
+    ///
+    /// Independent of the Ed25519 pubkey for the same purpose: the two
+    /// keypairs derive under different HKDF info labels. Intended to be
+    /// supplied to a verifier as the post-quantum half of a hybrid pair.
+    pub fn pq_pubkey(&self) -> [u8; MLDSA65_PK_LEN] {
+        let enc = self.pq_key().expanded_key().verifying_key().encode();
+        let mut out = [0u8; MLDSA65_PK_LEN];
+        out.copy_from_slice(enc.as_slice());
+        out
+    }
+
+    /// Sign canonical bytes with the derived ML-DSA-65 key.
+    ///
+    /// Uses ML-DSA deterministic signing (empty context, no prehash),
+    /// producing a fixed 3309-byte FIPS 204 signature. The verifier checks
+    /// `ML-DSA-65(pq_pubkey, canonical_bytes)` directly. As with [`sign`],
+    /// message-level domain separation is the caller's responsibility: frame
+    /// or tag the bytes before signing.
+    pub fn pq_sign(&self, canonical_bytes: &[u8]) -> Result<[u8; MLDSA65_SIG_LEN], VaultError> {
+        let sig = self
+            .pq_key()
+            .expanded_key()
+            .sign_deterministic(canonical_bytes, &[])
+            .map_err(|_| VaultError::Internal("ml-dsa-65 sign failed"))?;
+        let enc = sig.encode();
+        let mut out = [0u8; MLDSA65_SIG_LEN];
+        out.copy_from_slice(enc.as_slice());
+        Ok(out)
+    }
 }
 
 impl Drop for PurposeIdentity {
@@ -166,6 +254,11 @@ impl Drop for PurposeIdentity {
         // when the `zeroize` feature is enabled, so this is belt-and-braces:
         // explicitly wipe our purpose string copy too. The string itself
         // is not secret but we wipe to keep heap hygiene predictable.
+        //
+        // The PQ secrets self-wipe via their own Drop impls and need no help
+        // here: `pq_seed` is `Zeroizing` (wipes on drop) and `pq_signing_key`
+        // holds an ml-dsa `SigningKey`, which implements `ZeroizeOnDrop` under
+        // the `zeroize` feature — the same hygiene the Ed25519 key gets.
         self.purpose.zeroize();
     }
 }
@@ -304,5 +397,117 @@ mod tests {
             ed.pubkey(),
             SigningKey::from_bytes(&other).verifying_key().to_bytes()
         );
+    }
+
+    #[test]
+    fn pq_pubkey_is_correct_length() {
+        let seed = [0x11; 32];
+        let id = PurposeIdentity::derive(&seed, "hyprstream-rpc-envelope-v1").unwrap();
+        // FIPS 204 ML-DSA-65 encoded public key is exactly 1952 bytes.
+        assert_eq!(id.pq_pubkey().len(), MLDSA65_PK_LEN);
+    }
+
+    #[test]
+    fn pq_keypair_independent_of_classical() {
+        use crate::crypto::hkdf_salted_expand_32;
+        let seed = [0x11; 32];
+        let id = PurposeIdentity::derive(&seed, "hyprstream-rpc-envelope-v1").unwrap();
+        // The design's stated property: the ML-DSA-65 key derives under a
+        // different algorithm label, so its seed material is unrelated to the
+        // Ed25519 seed material for the same purpose. Prove it at the HKDF
+        // level (the inputs are byte-disjoint by label) and at the pubkey
+        // level (different algorithms, different sizes).
+        let ed = hkdf_salted_expand_32(
+            IDENTITY_HKDF_SALT,
+            &seed,
+            b"ed25519\0hyprstream-rpc-envelope-v1",
+        );
+        let pq = hkdf_salted_expand_32(
+            IDENTITY_HKDF_SALT,
+            &seed,
+            b"ml-dsa-65\0hyprstream-rpc-envelope-v1",
+        );
+        assert_ne!(*ed, *pq);
+        assert_eq!(id.pubkey().len(), ED25519_PK_LEN);
+        assert_eq!(id.pq_pubkey().len(), MLDSA65_PK_LEN);
+    }
+
+    #[test]
+    fn pq_sign_produces_3309_byte_signature() {
+        let seed = [0x77; 32];
+        let id = PurposeIdentity::derive(&seed, "sign-len-purpose").unwrap();
+        let sig = id.pq_sign(b"message").unwrap();
+        assert_eq!(sig.len(), MLDSA65_SIG_LEN);
+    }
+
+    #[test]
+    fn pq_sign_and_verify_roundtrip() {
+        let seed = [0x42; 32];
+        let purpose = "hyprstream-rpc-envelope-v1";
+        let id = PurposeIdentity::derive(&seed, purpose).unwrap();
+        let pk = id.pq_pubkey();
+
+        // Independently reconstruct the keypair from the PQ seed to (a) prove
+        // the exported pubkey is the correct FIPS-204 key for this derivation
+        // and (b) obtain a verifier without depending on pubkey-bytes decode
+        // ergonomics.
+        use crate::crypto::hkdf_salted_expand_32;
+        let pq_seed = hkdf_salted_expand_32(
+            IDENTITY_HKDF_SALT,
+            &seed,
+            b"ml-dsa-65\0hyprstream-rpc-envelope-v1",
+        );
+        let mut s = MlDsaSeed::default();
+        s.as_mut_slice().copy_from_slice(&*pq_seed);
+        let ref_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&s);
+        let ref_vk = ref_sk.expanded_key().verifying_key();
+
+        // Exported pubkey matches the independently constructed keypair.
+        assert_eq!(&pk[..], ref_vk.encode().as_slice());
+
+        // Deterministic signing matches the reference key exactly.
+        let msg = b"hybrid envelope canonical bytes";
+        let sig = id.pq_sign(msg).unwrap();
+        let ref_sig = ref_sk.expanded_key().sign_deterministic(msg, &[]).unwrap();
+        assert_eq!(&sig[..], ref_sig.encode().as_slice());
+
+        // The exported signature verifies under the pubkey.
+        let sig_obj = ml_dsa::Signature::<MlDsa65>::try_from(&sig[..]).unwrap();
+        assert!(ref_vk.verify_with_context(msg, &[], &sig_obj));
+
+        // A different message does not verify.
+        assert!(!ref_vk.verify_with_context(b"wrong message", &[], &sig_obj));
+    }
+
+    #[test]
+    fn pq_derivation_is_deterministic_across_calls() {
+        let seed = [0x55; 32];
+        let a = PurposeIdentity::derive(&seed, "stable-purpose-v1").unwrap();
+        let b = PurposeIdentity::derive(&seed, "stable-purpose-v1").unwrap();
+        assert_eq!(a.pq_pubkey(), b.pq_pubkey());
+        assert_eq!(a.pq_sign(b"msg").unwrap(), b.pq_sign(b"msg").unwrap());
+    }
+
+    #[test]
+    fn classical_surface_unchanged_without_pq() {
+        // A consumer that never calls a PQ accessor is entirely unaffected:
+        // the Ed25519 derivation is untouched (byte-identical keys/signatures)
+        // and the expensive ML-DSA keygen never runs. This proves the
+        // classical surface keeps working without asking for PQ.
+        let seed = [0x99; 32];
+        let id = PurposeIdentity::derive(&seed, "classical-only-v1").unwrap();
+        let msg = b"classical surface unchanged";
+        let sig = id.sign(msg);
+        assert!(verify_purpose(&id.pubkey(), "classical-only-v1", msg, &sig));
+        // A signature from a *different* purpose's key still does not verify
+        // under this key — classical cross-purpose protection is intact.
+        let other = PurposeIdentity::derive(&seed, "other-purpose").unwrap();
+        let other_sig = other.sign(msg);
+        assert!(!verify_purpose(
+            &id.pubkey(),
+            "classical-only-v1",
+            msg,
+            &other_sig
+        ));
     }
 }

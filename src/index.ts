@@ -201,6 +201,30 @@ class InProcessIdentityHandle implements IdentityHandleClient {
   }
 
   /**
+   * 1952-byte ML-DSA-65 (FIPS 204) public key for this purpose — the
+   * post-quantum half of the hybrid pair, independent of the Ed25519
+   * `pubkey`. The underlying ML-DSA keypair is materialized on first PQ use.
+   */
+  async pqPubkey(): Promise<Uint8Array> {
+    if (!this.inner) {
+      throw new Error('IdentityHandle is closed');
+    }
+    return this.inner.pqPubkey();
+  }
+
+  /**
+   * Sign canonical bytes with the derived ML-DSA-65 key, returning a fixed
+   * 3309-byte FIPS 204 signature (deterministic, no prehash). Async per the
+   * forward-compat contract.
+   */
+  async pqSign(canonicalBytes: Uint8Array): Promise<Uint8Array> {
+    if (!this.inner) {
+      throw new Error('IdentityHandle is closed');
+    }
+    return this.inner.pqSign(canonicalBytes);
+  }
+
+  /**
    * Drop the handle, zeroizing the derived key. After close, the handle is
    * no longer usable. Async per the forward-compat contract.
    */

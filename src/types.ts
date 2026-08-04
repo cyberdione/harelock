@@ -77,12 +77,18 @@ export interface VaultClient {
 }
 
 /**
- * Opaque handle to a per-purpose Ed25519 identity.
+ * Opaque handle to a per-purpose identity: a classical Ed25519 key plus an
+ * ML-DSA-65 post-quantum key, both derived from the same vault seed.
  *
  * `pubkey` is cached at open time (returned as part of the open response in
  * the iframe case) so it's synchronously available — no per-call RTT for
  * reading the public key. `sign` and `close` are async to accommodate the
  * iframe transport.
+ *
+ * The post-quantum accessors (`pqPubkey`, `pqSign`) surface the ML-DSA-65
+ * half of the hybrid pair so a consumer can supply hyprstream's `pq_pubkey`
+ * and `pq_sign_fn`. They are optional: a consumer that never calls them is
+ * entirely unaffected (the ML-DSA keygen never runs).
  */
 export interface IdentityHandleClient {
   /** 32-byte Ed25519 public key for this purpose. Cached, always present. */
@@ -103,6 +109,25 @@ export interface IdentityHandleClient {
    * signed message (and signer pubkey) instead.
    */
   sign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
+
+  /**
+   * 1952-byte ML-DSA-65 (FIPS 204) public key for this purpose, derived
+   * under its own algorithm label and cryptographically independent of the
+   * Ed25519 `pubkey`. Supply this as the post-quantum half of a hybrid
+   * signer pair (e.g. hyprstream's `pq_pubkey`). Materialized on first call.
+   */
+  pqPubkey(): Promise<Uint8Array>;
+
+  /**
+   * Sign canonical bytes with the derived per-purpose ML-DSA-65 key.
+   *
+   * Returns a fixed 3309-byte FIPS 204 signature (deterministic, empty
+   * context, no prehash); verifiers check `ML-DSA-65(pqPubkey,
+   * canonicalBytes)` directly. Within a purpose, message-level domain
+   * separation is the caller's responsibility: frame or tag the bytes
+   * before signing.
+   */
+  pqSign(canonicalBytes: Uint8Array): Promise<Uint8Array>;
 
   /** Release the handle. After close, further sign()/pubkey access is undefined. */
   close(): Promise<void>;

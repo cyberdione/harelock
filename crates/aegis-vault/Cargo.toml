@@ -40,6 +40,10 @@ hmac           = "0.12"
 ed25519-dalek  = { version = "2", default-features = false, features = ["zeroize", "digest", "rand_core"] }
 x25519-dalek   = { version = "2", default-features = false, features = ["zeroize", "static_secrets"] }
 
+# Post-quantum signatures (hybrid slot). Pure-Rust FIPS-204 ML-DSA. Only the
+# deterministic signing path is used (no RNG), so getrandom is disabled.
+ml-dsa         = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+
 [build-dependencies]
 capnpc         = "0.20"
 
