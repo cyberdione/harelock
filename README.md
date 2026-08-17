@@ -1,4 +1,4 @@
-# aegis-vault
+# Harelock
 
 > Encrypted browser identity vault. Passphrase + WebAuthn-PRF, AES-256-GCM at rest, HSM-shaped per-purpose Ed25519 signing slots.
 
