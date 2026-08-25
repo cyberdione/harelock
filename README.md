@@ -307,20 +307,22 @@ The `aegis-vault` Rust crate exposes a `verify_purpose` test helper for round-tr
 
 Pages are independently encrypted namespaces within the vault. Each page has its own AES-256-GCM subkey derived from the root seed via HKDF.
 
-```ts
-await vault.pageSet('auth', 'refresh_token', 'abc...');
-await vault.pageSet('auth', 'client_id', 'xyz...');
-await vault.pageSet('hosts', 'host:host_42', JSON.stringify({...}));
+Since storage format **v3**, each entry is persisted as its own AEAD-sealed IDB record — a write re-encrypts only that entry, never the whole page. Entry keys live inside the ciphertext; records are addressed by a blinded id (`HMAC-SHA256(page_subkey, entry_key)`, hex) that is unlinkable to the entry key, and the AAD binds (page name, blinded id, per-entry counter) so a record cannot be relocated to another entry or page. Legacy v2 whole-page blobs are migrated to v3 records automatically on unlock.
 
-const token = await vault.pageGet('auth', 'refresh_token');
-const allAuth = await vault.pageEntries('auth');
+```ts
+await vault.pageSetBytes('auth', 'refresh_token', bytes);
+await vault.pageSetBytes('auth', 'client_id', bytes);
+await vault.pageSetBytes('hosts', 'host:host_42', bytes);
+
+const token = await vault.pageGetBytes('auth', 'refresh_token');
+const allAuth = await vault.pageEntriesBytes('auth');
 ```
 
-All page operations are async. See "Async API contract" above for why.
+All page operations are async. See "Async API contract" above for why. Values are opaque bytes (`Uint8Array`); the `TypedPage<T>` wrapper adds typed encode/decode (capnp, JSON, …) on top.
 
 ### Well-known page names
 
-The crate validates against a fixed list of page names so the on-disk `page_id` byte stays stable across consumers. v0.2 supports:
+Any non-empty UTF-8 page name up to 255 bytes is valid. The conventional names are:
 
 | Page | Intended use |
 |---|---|
@@ -328,8 +330,6 @@ The crate validates against a fixed list of page names so the on-disk `page_id` 
 | `auth` | OAuth refresh tokens, dynamic client IDs |
 | `llm` | LLM provider API keys |
 | `prefs` | App preferences and small config |
-
-Adding a new well-known page requires bumping the crate version and adding a `PageId` variant. Future versions may relax this if free-form page names prove safe.
 
 ## Architecture
 

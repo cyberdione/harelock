@@ -33,7 +33,10 @@ use crate::format::{
     KDF_SALT_LEN, META_VERSION, ROOT_SEED_CT_LEN, ROOT_SEED_LEN,
 };
 use crate::identity::PurposeIdentity;
-use crate::page::{decrypt_page, encrypt_page, PageState};
+use crate::page::{
+    decrypt_entry, decrypt_page, derive_page_key, encrypt_entry, encrypt_page, entry_record_id,
+    PageState,
+};
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -158,8 +161,8 @@ impl Vault {
     }
 
     /// Create an in-memory ephemeral vault. No IDB persistence — the TS shim
-    /// is expected to track this state and skip writing `pageEncrypt()` output
-    /// to disk. The Rust crate itself does not distinguish ephemeral from
+    /// is expected to track this state and skip writing `pageEncryptEntry()`
+    /// output to disk. The Rust crate itself does not distinguish ephemeral from
     /// persistent vaults; this is just a convenience constructor that
     /// generates a fresh root seed without any KDF round.
     ///
@@ -195,12 +198,39 @@ impl Vault {
 
     // ── Pages ───────────────────────────────────────────────────────────────
 
-    /// Decrypt a page from its IDB blob and load it into memory.
+    /// Decrypt a legacy v2 whole-page blob and load it into memory.
+    ///
+    /// v2 blobs are a READ-ONLY migration source: the shim loads them on
+    /// unlock, immediately re-persists every entry as a v3 record, and
+    /// deletes the v2 record. Every entry inherits the v2 page counter as
+    /// its per-entry counter baseline.
     #[wasm_bindgen(js_name = pageLoad)]
     pub fn page_load(&mut self, name: &str, ciphertext: &[u8]) -> Result<(), JsError> {
         let state = decrypt_page(name, ciphertext, &self.root_seed)?;
         self.pages.insert(name.to_owned(), state);
         Ok(())
+    }
+
+    /// Decrypt a v3 per-entry record and merge it into the in-memory page.
+    ///
+    /// The record self-describes its entry key (inside the ciphertext). A
+    /// record whose page name, blinded entry id, or payload key is
+    /// inconsistent fails closed; the shim skips failed records so one bad
+    /// record cannot block unlock.
+    #[wasm_bindgen(js_name = pageLoadEntry)]
+    pub fn page_load_entry(&mut self, name: &str, ciphertext: &[u8]) -> Result<(), JsError> {
+        self.page_load_entry_impl(name, ciphertext)
+            .map_err(JsError::from)
+    }
+
+    /// Blinded IDB record id for an entry, hex-encoded.
+    /// `HMAC-SHA256(page_subkey, "aegis-entry-id-v3" || entry_key)` — the shim
+    /// addresses `page-v3:<name>:<id>` records with it. Deterministic, and
+    /// unlinkable to the entry key for anyone holding only IDB contents.
+    #[wasm_bindgen(js_name = pageEntryRecordId)]
+    pub fn page_entry_record_id(&self, name: &str, key: &str) -> Result<String, JsError> {
+        self.page_entry_record_id_impl(name, key)
+            .map_err(JsError::from)
     }
 
     /// Look up a key in a page. Returns `null` for absent keys or unloaded pages.
@@ -211,8 +241,9 @@ impl Vault {
             .and_then(|p| p.get(key).map(<[u8]>::to_vec))
     }
 
-    /// Set a key in a page. Auto-creates the in-memory page if it doesn't exist yet.
-    /// The change is not persisted until the caller invokes `pageEncrypt(name)`.
+    /// Set a key in a page. Auto-creates the in-memory page if it doesn't
+    /// exist yet. The change is not persisted until the caller invokes
+    /// `pageEncryptEntry(name, key)` and stores the resulting record.
     #[wasm_bindgen(js_name = pageSetBytes)]
     pub fn page_set_bytes(&mut self, name: &str, key: &str, value: &[u8]) {
         self.pages
@@ -222,6 +253,7 @@ impl Vault {
     }
 
     /// Delete a key from a page. No-op if the page or key doesn't exist.
+    /// The caller must also delete the corresponding IDB record.
     #[wasm_bindgen(js_name = pageDeleteBytes)]
     pub fn page_delete_bytes(&mut self, name: &str, key: &str) {
         if let Some(p) = self.pages.get_mut(name) {
@@ -236,8 +268,8 @@ impl Vault {
         use js_sys::{Object, Uint8Array};
         let obj = Object::new();
         if let Some(page) = self.pages.get(name) {
-            for (k, v) in &page.entries {
-                let arr = Uint8Array::from(v.as_slice());
+            for (k, e) in &page.entries {
+                let arr = Uint8Array::from(e.value.as_slice());
                 js_sys::Reflect::set(&obj, &k.into(), &arr.into())
                     .map_err(|_| VaultError::Internal("pageEntriesBytes reflect set failed"))?;
             }
@@ -245,13 +277,14 @@ impl Vault {
         Ok(obj.into())
     }
 
-    /// Encrypt the in-memory page state for IDB write. Increments the page's
-    /// monotonic counter. Returns the full versioned blob.
-    #[wasm_bindgen(js_name = pageEncrypt)]
-    pub fn page_encrypt(&mut self, name: &str) -> Result<Vec<u8>, JsError> {
-        let state = self.pages.entry(name.to_owned()).or_default();
-        let blob = encrypt_page(name, state, &self.root_seed)?;
-        Ok(blob)
+    /// Encrypt one entry as a self-contained v3 record for IDB write. Bumps
+    /// the entry's monotonic counter. Errors if the entry is not in memory —
+    /// persisting an entry the vault has not loaded/created is a bug in the
+    /// caller, and failing closed prevents blind whole-record overwrites.
+    #[wasm_bindgen(js_name = pageEncryptEntry)]
+    pub fn page_encrypt_entry(&mut self, name: &str, key: &str) -> Result<Vec<u8>, JsError> {
+        self.page_encrypt_entry_impl(name, key)
+            .map_err(JsError::from)
     }
 
     // ── Identity slots ──────────────────────────────────────────────────────
@@ -360,6 +393,52 @@ impl Vault {
             meta_blob: meta_blob.to_vec(),
             pages: BTreeMap::new(),
         })
+    }
+}
+
+/// Native-only helpers — NOT exposed to JS. `page_encrypt` produces legacy v2
+/// whole-page blobs and exists only so tests can build migration fixtures;
+/// the wasm surface offers no v2 write path. The `*_impl` variants are the
+/// testable cores of the wasm wrappers (a `JsError` cannot be constructed on
+/// non-wasm targets, so error paths must return `VaultError` to be testable).
+impl Vault {
+    pub fn page_encrypt(&mut self, name: &str) -> Result<Vec<u8>, JsError> {
+        let state = self.pages.entry(name.to_owned()).or_default();
+        Ok(encrypt_page(name, state, &self.root_seed)?)
+    }
+
+    pub fn page_load_entry_impl(
+        &mut self,
+        name: &str,
+        ciphertext: &[u8],
+    ) -> Result<(), VaultError> {
+        let (key, entry) = decrypt_entry(name, ciphertext, &self.root_seed)?;
+        self.pages
+            .entry(name.to_owned())
+            .or_default()
+            .entries
+            .insert(key, entry);
+        Ok(())
+    }
+
+    pub fn page_entry_record_id_impl(&self, name: &str, key: &str) -> Result<String, VaultError> {
+        crate::page::validate_page_name(name)?;
+        crate::page::validate_entry_key(key)?;
+        let page_key = derive_page_key(&self.root_seed, name);
+        Ok(hex_encode(&entry_record_id(&page_key, key)))
+    }
+
+    pub fn page_encrypt_entry_impl(
+        &mut self,
+        name: &str,
+        key: &str,
+    ) -> Result<Vec<u8>, VaultError> {
+        let entry = self
+            .pages
+            .get_mut(name)
+            .and_then(|p| p.entry_mut(key))
+            .ok_or(VaultError::InvalidArgument("entry not loaded"))?;
+        encrypt_entry(name, key, entry, &self.root_seed)
     }
 }
 
@@ -504,6 +583,17 @@ fn derive_meta_key(
     Ok(hkdf_expand_32(&*combined, b"aegis-meta-v1"))
 }
 
+/// Lowercase hex encoding for blinded entry record ids (no external dep).
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::str_to_string)]
 mod tests {
@@ -564,6 +654,86 @@ mod tests {
             v2.page_get_bytes("auth", "client_id"),
             Some(b"client-xyz".to_vec())
         );
+    }
+
+    #[test]
+    fn entry_v3_roundtrip_across_sessions() {
+        let mut v1 = Vault::create_new("pw", None).unwrap();
+        v1.page_set_bytes("auth", "refresh_token", b"abc123");
+        let id = v1.page_entry_record_id("auth", "refresh_token").unwrap();
+        assert_eq!(id.len(), 64); // 32 bytes hex-encoded
+        let blob = v1.page_encrypt_entry("auth", "refresh_token").unwrap();
+
+        let mut v2 = Vault::unlock(&v1.meta_blob(), "pw", None).unwrap();
+        v2.page_load_entry("auth", &blob).unwrap();
+        assert_eq!(
+            v2.page_get_bytes("auth", "refresh_token"),
+            Some(b"abc123".to_vec())
+        );
+        // Record ids are deterministic for the same (page, key, root seed).
+        assert_eq!(
+            v2.page_entry_record_id("auth", "refresh_token").unwrap(),
+            id
+        );
+    }
+
+    #[test]
+    fn encrypt_entry_requires_loaded_entry() {
+        // Failing closed here is what stops a stale session from blindly
+        // persisting a record it never loaded.
+        let mut v = Vault::create_new("pw", None).unwrap();
+        assert!(v.page_encrypt_entry_impl("auth", "missing").is_err());
+        v.page_set_bytes("auth", "k", b"v");
+        assert!(v.page_encrypt_entry_impl("other-page", "k").is_err());
+    }
+
+    #[test]
+    fn v2_to_v3_migration_roundtrip() {
+        let mut v1 = Vault::create_new("pw", None).unwrap();
+        v1.page_set_bytes("auth", "refresh_token", b"abc123");
+        v1.page_set_bytes("auth", "client_id", b"client-xyz");
+        let v2_blob = v1.page_encrypt("auth").unwrap();
+
+        // New session loads the legacy v2 blob (as the shim does on unlock).
+        let mut v2 = Vault::unlock(&v1.meta_blob(), "pw", None).unwrap();
+        v2.page_load("auth", &v2_blob).unwrap();
+
+        // Shim migration: re-persist every entry as a v3 record.
+        let keys: Vec<String> = v2.pages["auth"].entries.keys().cloned().collect();
+        let mut records = Vec::new();
+        for k in &keys {
+            let id = v2.page_entry_record_id("auth", k).unwrap();
+            let blob = v2.page_encrypt_entry("auth", k).unwrap();
+            records.push((id, blob));
+        }
+        assert_eq!(records.len(), 2);
+
+        // A later session loads ONLY v3 records and sees identical state.
+        let mut v3 = Vault::unlock(&v1.meta_blob(), "pw", None).unwrap();
+        for (_id, blob) in &records {
+            v3.page_load_entry("auth", blob).unwrap();
+        }
+        assert_eq!(
+            v3.page_get_bytes("auth", "refresh_token"),
+            Some(b"abc123".to_vec())
+        );
+        assert_eq!(
+            v3.page_get_bytes("auth", "client_id"),
+            Some(b"client-xyz".to_vec())
+        );
+        // Counters continue from the v2 page-counter baseline (1), bumped by
+        // the migration encrypt (2).
+        let e = v3.pages["auth"].entry("refresh_token").unwrap();
+        assert_eq!(e.counter, 2);
+    }
+
+    #[test]
+    fn v3_records_do_not_cross_pages() {
+        let mut v = Vault::create_new("pw", None).unwrap();
+        v.page_set_bytes("auth", "k", b"v");
+        let blob = v.page_encrypt_entry_impl("auth", "k").unwrap();
+        // Loading an auth record as another page fails closed (AAD + name).
+        assert!(v.page_load_entry_impl("hosts", &blob).is_err());
     }
 
     #[test]

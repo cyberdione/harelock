@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — per-entry page storage (blob format v3, breaking at rest, auto-migrated)
+- **Each page entry is now its own AEAD-sealed IDB record.** Previously every
+  write re-serialized and re-encrypted the whole page (blob format v2), so a
+  single-key write cost O(page) and a session with a stale in-memory page
+  could clobber the entire stored page on its first write. Writes are now
+  O(entry), and a stale session can damage at most the entries it actually
+  wrote.
+- Record layout: `page-v3:<pageName>:<hex(entry_id)>` where
+  `entry_id = HMAC-SHA256(page_subkey, "aegis-entry-id-v3\0" || entry_key)`.
+  Entry keys live **inside the ciphertext** (payload is
+  `[key_len][key][value]`); only the blinded id is cleartext, so per-entry
+  storage does not leak entry names. The AAD binds (page name, blinded id,
+  per-entry counter), and a post-decrypt check verifies the payload key
+  hashes to the header's id — records cannot be relocated across entries or
+  pages.
+- Counters are now **per entry** (were per page). v2 pages migrate on unlock:
+  every entry inherits the v2 page counter as its baseline, each entry is
+  re-persisted as a v3 record, and the v2 blob is deleted. The migration is
+  idempotent and crash-safe (the v2 blob is deleted only after all its v3
+  records are written).
+- Rollback granularity shrinks from whole-page to per-entry. Counter
+  monotonicity across sessions (high-water enforcement) remains a future
+  sync-layer concern — unchanged posture, smaller unit.
+
+### Changed — wasm API
+- Added `pageEncryptEntry(name, key)`, `pageLoadEntry(name, blob)`, and
+  `pageEntryRecordId(name, key)`. `pageEncryptEntry` fails closed if the
+  entry is not in memory — persisting an entry the vault never loaded is a
+  caller bug.
+- **Removed `pageEncrypt`** (v2 whole-page writer) from the JS-facing
+  surface. `pageLoad` remains as the v2 migration reader. `pageGetBytes` /
+  `pageSetBytes` / `pageDeleteBytes` / `pageEntriesBytes` are unchanged.
+- Entry keys are now validated: non-empty, ≤255 UTF-8 bytes.
+
 ### Changed — prebuilt browser package (packaging only, no API change)
 - `@cyberdione/aegis-vault-web` now ships **prebuilt** JS + WASM. The `prepare`
   lifecycle hook (which ran the full Rust / `wasm-pack` / capnproto build at

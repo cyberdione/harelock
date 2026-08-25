@@ -49,7 +49,9 @@ Two boundaries the derivation enforces beyond that:
 - **Within a single purpose**, message-level domain separation is the **caller's responsibility**: if two protocols consume signatures under the same purpose, the caller must frame or tag the signed bytes (and should prefer distinct purposes instead). The vault intentionally does not invent a message framing of its own — that produced the non-standard prehash this document previously described, which broke interop with standard Ed25519 verifiers.
 
 ### AEAD tampering
-All ciphertext (root seed, every page) is AES-256-GCM with the page header bound as AAD. Any bit flip in the stored blob — header byte, IV, ciphertext, tag — fails decryption. There is no plaintext recovery path that bypasses authentication.
+All ciphertext (root seed, every page entry) is AES-256-GCM. Since storage format v3, each entry is an independent record whose AAD binds (page name, blinded entry id, per-entry counter); the entry key itself lives inside the ciphertext, and a post-decrypt check verifies it hashes to the record's blinded id. Any bit flip in a stored record — header byte, entry id, IV, ciphertext, tag — fails decryption, and a record replayed under a different entry id or page fails the same way. There is no plaintext recovery path that bypasses authentication.
+
+Rollback granularity is per entry: an attacker who can write IDB can revert one entry to an older valid record, but cannot use that entry's record to affect any other entry or page. Counters are bound per record as a sync vector; enforcement of counter monotonicity across sessions (high-water tracking) is a future sync-layer concern, not yet implemented.
 
 ### WebAuthn-PRF as a hardware second factor
 When enrolled, the vault requires *both* the passphrase *and* the hardware authenticator's PRF output to derive the meta key. Losing the hardware token (or the passphrase) makes the vault unrecoverable. There is no recovery code in v0.1; this is by design and disclosed in the README.

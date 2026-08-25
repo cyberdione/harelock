@@ -13,7 +13,10 @@
  *
  * The Rust core has no notion of "mode" or persistence. This shim is
  * responsible for:
- *   - reading/writing the meta blob and per-page blobs to IDB
+ *   - reading/writing the meta blob and per-entry page records to IDB
+ *     (v3 storage: one AEAD-sealed record per entry, addressed by blinded
+ *     record id — see crates/aegis-vault/src/page.rs)
+ *   - migrating legacy v2 whole-page blobs to v3 records on unlock
  *   - tracking `locked` and `persistent` boolean state
  *   - notifying other tabs when the vault state changes
  *   - wrapping synchronous wasm methods in async contracts so the iframe
@@ -55,7 +58,10 @@ const VAULT_DB = 'aegis-vault';
 const VAULT_STORE = 'vault';
 const META_KEY = 'meta-v1';
 const CAPABILITY_KEY = 'capability-v1';
+/** Legacy v2 whole-page blob records (migration source only, never written). */
 const PAGE_KEY_PREFIX = 'page:';
+/** Current v3 per-entry records: `page-v3:<pageName>:<hex-blinded-entry-id>`. */
+const PAGE_V3_PREFIX = 'page-v3:';
 
 let _db: IDBDatabase | null = null;
 
@@ -105,22 +111,68 @@ async function idbPut(key: string, blob: Uint8Array): Promise<void> {
   });
 }
 
-async function idbGetAllPages(): Promise<Map<string, Uint8Array>> {
+async function idbGetAllRecords(): Promise<IdbRecord[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(VAULT_STORE, 'readonly');
     const req = tx.objectStore(VAULT_STORE).getAll();
-    req.onsuccess = () => {
-      const result = new Map<string, Uint8Array>();
-      for (const r of (req.result as IdbRecord[])) {
-        if (r.key.startsWith(PAGE_KEY_PREFIX)) {
-          result.set(r.key.slice(PAGE_KEY_PREFIX.length), r.blob);
-        }
-      }
-      resolve(result);
-    };
+    req.onsuccess = () => resolve(req.result as IdbRecord[]);
     req.onerror = () => reject(req.error);
   });
+}
+
+/**
+ * Load every persisted page into the freshly unlocked wasm vault, migrating
+ * legacy v2 whole-page blobs to v3 per-entry records.
+ *
+ * Order matters: v2 blobs load first, then v3 records override (a v3 record
+ * is always at least as recent as the v2 baseline it migrated from). After a
+ * v2 page loads, each entry is re-persisted as a `page-v3:` record and the
+ * v2 blob is deleted — so the migration completes exactly once and is safe to
+ * re-run after a crash (a half-migrated page simply migrates again; the v2
+ * blob is deleted only after all its v3 records are written).
+ *
+ * Corrupted blobs/records are skipped silently so one bad record can never
+ * block unlock.
+ */
+async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
+  const records = await idbGetAllRecords();
+  const v2Pages: string[] = [];
+
+  for (const r of records) {
+    if (r.key.startsWith(PAGE_KEY_PREFIX)) {
+      const name = r.key.slice(PAGE_KEY_PREFIX.length);
+      try {
+        v.pageLoad(name, r.blob);
+        v2Pages.push(name);
+      } catch (_e) {
+        // corrupted v2 page blob — skip
+      }
+    }
+  }
+  for (const r of records) {
+    if (r.key.startsWith(PAGE_V3_PREFIX)) {
+      // Key shape: page-v3:<name>:<64 hex>. The name itself may contain ':',
+      // so strip the prefix and the fixed-length ':<hex>' suffix.
+      const rest = r.key.slice(PAGE_V3_PREFIX.length);
+      const name = rest.slice(0, rest.length - 65);
+      try {
+        v.pageLoadEntry(name, r.blob);
+      } catch (_e) {
+        // corrupted / inconsistent v3 record — skip
+      }
+    }
+  }
+
+  for (const name of v2Pages) {
+    const entries = v.pageEntriesBytes(name) as Record<string, Uint8Array>;
+    for (const key of Object.keys(entries)) {
+      const id = v.pageEntryRecordId(name, key);
+      const blob = v.pageEncryptEntry(name, key);
+      await idbPut(PAGE_V3_PREFIX + name + ':' + id, blob);
+    }
+    await idbDelete(PAGE_KEY_PREFIX + name);
+  }
 }
 
 async function idbDelete(key: string): Promise<void> {
@@ -355,14 +407,7 @@ export class AegisVault implements VaultClient {
     }
     const v = WasmVault.unlockWithCapability(token, blob, meta);
     this.inner = v;
-    const pages = await idbGetAllPages();
-    for (const [name, pageBlob] of pages) {
-      try {
-        v.pageLoad(name, pageBlob);
-      } catch (_e) {
-        // corrupted page blob — skip
-      }
-    }
+    await loadPagesAndMigrate(v);
     this.setState({ locked: false, persistent: true });
   }
 
@@ -396,15 +441,10 @@ export class AegisVault implements VaultClient {
     this.inner = v;
     // Load all pages found in IDB — not just well-known ones. This supports
     // arbitrary page names (e.g. 'keys', 'cache') added by consumers.
-    // Corrupted blobs are skipped silently so one bad page can't block unlock.
-    const pages = await idbGetAllPages();
-    for (const [name, blob] of pages) {
-      try {
-        v.pageLoad(name, blob);
-      } catch (_e) {
-        // corrupted page blob — skip
-      }
-    }
+    // Legacy v2 whole-page blobs are migrated to v3 per-entry records here;
+    // corrupted records are skipped silently so one bad record can't block
+    // unlock.
+    await loadPagesAndMigrate(v);
     this.setState({ locked: false, persistent: true });
   }
 
@@ -482,8 +522,12 @@ export class AegisVault implements VaultClient {
     }
     this.inner.pageSetBytes(name, key, value);
     if (this._state.persistent) {
-      const blob = this.inner.pageEncrypt(name);
-      await idbPut(PAGE_KEY_PREFIX + name, blob);
+      // Per-entry persistence (v3): only this entry is re-encrypted and only
+      // its own IDB record is written — the rest of the page is untouched, so
+      // a stale session can clobber at most the entries it actually wrote.
+      const id = this.inner.pageEntryRecordId(name, key);
+      const blob = this.inner.pageEncryptEntry(name, key);
+      await idbPut(PAGE_V3_PREFIX + name + ':' + id, blob);
       this.broadcast();
     }
   }
@@ -492,10 +536,12 @@ export class AegisVault implements VaultClient {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
+    // The record id is a pure derivation from (page, key, root seed) — it
+    // does not depend on the entry being present in memory.
+    const id = this.inner.pageEntryRecordId(name, key);
     this.inner.pageDeleteBytes(name, key);
     if (this._state.persistent) {
-      const blob = this.inner.pageEncrypt(name);
-      await idbPut(PAGE_KEY_PREFIX + name, blob);
+      await idbDelete(PAGE_V3_PREFIX + name + ':' + id);
       this.broadcast();
     }
   }
@@ -526,9 +572,9 @@ export class AegisVault implements VaultClient {
 /**
  * Pages this vault pre-loads automatically on unlock. Consumers can store
  * data in any page name the Rust crate accepts (non-empty, ≤255 UTF-8 bytes).
- * Only the names listed here are eagerly loaded into memory at unlock time;
- * all other page names are valid but start empty until explicitly loaded via
- * `pageLoad` (or implicitly created on first `pageSet`).
+ * In practice the shim loads EVERY persisted page at unlock time (see
+ * `loadPagesAndMigrate`), so the well-known list is documentation of the
+ * conventional names, not a load allowlist.
  */
 export const WELL_KNOWN_PAGES = ['hosts', 'auth', 'llm', 'prefs'] as const;
 
