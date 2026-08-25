@@ -38,10 +38,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pageEntryRecordId(name, key)`. `pageEncryptEntry` fails closed if the
   entry is not in memory — persisting an entry the vault never loaded is a
   caller bug.
+- `pageDeleteBytes` now returns whether an in-memory entry was actually
+  removed; the shim persists the IDB record deletion **only** in that case,
+  so a session cannot delete the record of an entry it never loaded
+  (fail-closed, symmetric with `pageEncryptEntry`). Deleting a key that was
+  never set remains a silent no-op, so idempotent consumer deletes keep
+  working.
 - **Removed `pageEncrypt`** (v2 whole-page writer) from the JS-facing
   surface. `pageLoad` remains as the v2 migration reader. `pageGetBytes` /
-  `pageSetBytes` / `pageDeleteBytes` / `pageEntriesBytes` are unchanged.
+  `pageSetBytes` / `pageEntriesBytes` are unchanged.
 - Entry keys are now validated: non-empty, ≤255 UTF-8 bytes.
+
+### Added — TS test harness
+- `src/page-records.ts` extracts the IDB record-key scheme (classification,
+  parsing, construction) as pure functions; `tests/page-records.test.mjs`
+  covers them with `node:test` against the built output — including page
+  names containing `:` and malformed-record rejection. Wired as
+  `npm run test:ts` and a CI step in the `typescript` job. This is the
+  project's first TS-side test coverage.
 
 ### Changed — prebuilt browser package (packaging only, no API change)
 - `@cyberdione/aegis-vault-web` now ships **prebuilt** JS + WASM. The `prepare`

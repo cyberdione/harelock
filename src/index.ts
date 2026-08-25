@@ -40,6 +40,15 @@ import type {
   IdentityHandleClient,
 } from './types.js';
 
+import {
+  LEGACY_PAGE_KEY_PREFIX,
+  entryRecordKey,
+  entryRecordPageName,
+  isEntryRecord,
+  isLegacyPageRecord,
+  legacyPageName,
+} from './page-records.js';
+
 export type {
   VaultClient,
   VaultState,
@@ -58,10 +67,6 @@ const VAULT_DB = 'aegis-vault';
 const VAULT_STORE = 'vault';
 const META_KEY = 'meta-v1';
 const CAPABILITY_KEY = 'capability-v1';
-/** Legacy v2 whole-page blob records (migration source only, never written). */
-const PAGE_KEY_PREFIX = 'page:';
-/** Current v3 per-entry records: `page-v3:<pageName>:<hex-blinded-entry-id>`. */
-const PAGE_V3_PREFIX = 'page-v3:';
 
 let _db: IDBDatabase | null = null;
 
@@ -140,8 +145,8 @@ async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
   const v2Pages: string[] = [];
 
   for (const r of records) {
-    if (r.key.startsWith(PAGE_KEY_PREFIX)) {
-      const name = r.key.slice(PAGE_KEY_PREFIX.length);
+    if (isLegacyPageRecord(r.key)) {
+      const name = legacyPageName(r.key);
       try {
         v.pageLoad(name, r.blob);
         v2Pages.push(name);
@@ -151,11 +156,9 @@ async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
     }
   }
   for (const r of records) {
-    if (r.key.startsWith(PAGE_V3_PREFIX)) {
-      // Key shape: page-v3:<name>:<64 hex>. The name itself may contain ':',
-      // so strip the prefix and the fixed-length ':<hex>' suffix.
-      const rest = r.key.slice(PAGE_V3_PREFIX.length);
-      const name = rest.slice(0, rest.length - 65);
+    if (isEntryRecord(r.key)) {
+      const name = entryRecordPageName(r.key);
+      if (name === null) continue; // malformed record key — skip
       try {
         v.pageLoadEntry(name, r.blob);
       } catch (_e) {
@@ -169,9 +172,9 @@ async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
     for (const key of Object.keys(entries)) {
       const id = v.pageEntryRecordId(name, key);
       const blob = v.pageEncryptEntry(name, key);
-      await idbPut(PAGE_V3_PREFIX + name + ':' + id, blob);
+      await idbPut(entryRecordKey(name, id), blob);
     }
-    await idbDelete(PAGE_KEY_PREFIX + name);
+    await idbDelete(LEGACY_PAGE_KEY_PREFIX + name);
   }
 }
 
@@ -451,7 +454,7 @@ export class AegisVault implements VaultClient {
   /**
    * Start an ephemeral session — fresh in-memory root seed, no IDB writes.
    * The Rust crate generates the seed; the TS shim records `persistent: false`
-   * so subsequent `pageSet` writes don't touch IDB.
+   * so subsequent `pageSetBytes` writes don't touch IDB.
    *
    * **Deliberately not named `startAnonymous` to avoid the hyprstream
    * `Subject: anonymous` collision.** See README §"Naming: avoiding `anonymous`".
@@ -527,7 +530,7 @@ export class AegisVault implements VaultClient {
       // a stale session can clobber at most the entries it actually wrote.
       const id = this.inner.pageEntryRecordId(name, key);
       const blob = this.inner.pageEncryptEntry(name, key);
-      await idbPut(PAGE_V3_PREFIX + name + ':' + id, blob);
+      await idbPut(entryRecordKey(name, id), blob);
       this.broadcast();
     }
   }
@@ -536,12 +539,14 @@ export class AegisVault implements VaultClient {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    // The record id is a pure derivation from (page, key, root seed) — it
-    // does not depend on the entry being present in memory.
-    const id = this.inner.pageEntryRecordId(name, key);
-    this.inner.pageDeleteBytes(name, key);
-    if (this._state.persistent) {
-      await idbDelete(PAGE_V3_PREFIX + name + ':' + id);
+    // Fail-closed symmetry with pageSetBytes: the core reports whether an
+    // in-memory entry was actually removed, and only then do we delete the
+    // persisted record — a session can never delete the record of an entry
+    // it never loaded. Deleting a key that was never set is a silent no-op.
+    const removed = this.inner.pageDeleteBytes(name, key);
+    if (removed && this._state.persistent) {
+      const id = this.inner.pageEntryRecordId(name, key);
+      await idbDelete(entryRecordKey(name, id));
       this.broadcast();
     }
   }

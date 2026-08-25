@@ -74,8 +74,9 @@ impl PageState {
         }
     }
 
-    pub fn delete(&mut self, key: &str) {
-        self.entries.remove(key);
+    /// Delete an entry. Returns `true` if the entry existed in memory.
+    pub fn delete(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
     }
 }
 

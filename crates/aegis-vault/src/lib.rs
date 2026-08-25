@@ -252,12 +252,17 @@ impl Vault {
             .set(key, value.to_vec());
     }
 
-    /// Delete a key from a page. No-op if the page or key doesn't exist.
-    /// The caller must also delete the corresponding IDB record.
+    /// Delete a key from a page. Returns `true` if an in-memory entry was
+    /// actually removed — the shim persists the IDB record deletion ONLY in
+    /// that case, so a session can never blindly delete the record of an
+    /// entry it never loaded (symmetric with `pageEncryptEntry` failing
+    /// closed). Deleting a key that was never set is a silent no-op, so
+    /// idempotent consumer deletes keep working.
     #[wasm_bindgen(js_name = pageDeleteBytes)]
-    pub fn page_delete_bytes(&mut self, name: &str, key: &str) {
-        if let Some(p) = self.pages.get_mut(name) {
-            p.delete(key);
+    pub fn page_delete_bytes(&mut self, name: &str, key: &str) -> bool {
+        match self.pages.get_mut(name) {
+            Some(p) => p.delete(key),
+            None => false,
         }
     }
 
@@ -725,6 +730,17 @@ mod tests {
         // the migration encrypt (2).
         let e = v3.pages["auth"].entry("refresh_token").unwrap();
         assert_eq!(e.counter, 2);
+    }
+
+    #[test]
+    fn delete_reports_actual_removal() {
+        let mut v = Vault::create_new("pw", None).unwrap();
+        // Missing page and missing key both report no removal.
+        assert!(!v.page_delete_bytes("auth", "k"));
+        v.page_set_bytes("auth", "k", b"v");
+        assert!(!v.page_delete_bytes("auth", "missing"));
+        assert!(v.page_delete_bytes("auth", "k"));
+        assert!(!v.page_delete_bytes("auth", "k")); // already gone
     }
 
     #[test]

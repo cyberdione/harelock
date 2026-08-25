@@ -94,7 +94,7 @@ The vault deliberately does **not** copy another project's derivation constants 
 **This is the most important caveat.** Once the user has unlocked the vault, an attacker who achieves JavaScript execution in the same origin can:
 
 1. Call `await vault.identityOpen('hyprstream-rpc-envelope-v1').then(h => h.sign(arbitrary_bytes))` and obtain a valid signature for whatever bytes they choose. Domain separation prevents *cross*-purpose forgery, but the attacker can still forge for the same purpose.
-2. Read pages via `await vault.pageEntries('auth')` and recover refresh tokens.
+2. Read pages via `await vault.pageEntriesBytes('auth')` and recover refresh tokens.
 3. Hold references to `IdentityHandleClient` objects across `vault.lock()` calls.
 4. **Bypass the Web Component widget entirely.** Shadow DOM is encapsulation, not isolation (see next section).
 

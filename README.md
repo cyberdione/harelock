@@ -152,8 +152,9 @@ const canonical = new Uint8Array([1, 2, 3, 4]);
 const signature: Uint8Array = await id.sign(canonical);
 
 // 5. Persist OAuth tokens encrypted at rest.
-await vault.pageSet('auth', 'refresh_token_host_a', '...');
-await vault.pageSet('auth', 'client_id_host_a', '...');
+const tokenBytes = new TextEncoder().encode('...');
+await vault.pageSetBytes('auth', 'refresh_token_host_a', tokenBytes);
+await vault.pageSetBytes('auth', 'client_id_host_a', tokenBytes);
 
 // 6. On reload + unlock, the same purpose returns the same key.
 await id.close();
@@ -205,7 +206,7 @@ See [`docs/examples/react-with-widget.tsx`](docs/examples/react-with-widget.tsx)
 
 **All cross-boundary vault methods are `async`**, even though the current in-process backend resolves synchronously underneath. This is a forward-compatibility contract: a future cross-origin iframe deployment ([Phase D](#phases)) will use the same interface but round-trip each call through `postMessage`. Keeping consumer code async-shaped from day one means the transport swap is invisible.
 
-In practice: `pageGet`, `pageEntries`, `identityOpen`, `IdentityHandle.sign`, and `IdentityHandle.close` all return `Promise`s. The exceptions are `IdentityHandle.pubkey` (cached at open time, synchronous field access) and `lock()` (fire-and-forget local zeroize).
+In practice: `pageGetBytes`, `pageEntriesBytes`, `identityOpen`, `IdentityHandle.sign`, and `IdentityHandle.close` all return `Promise`s. The exceptions are `IdentityHandle.pubkey` (cached at open time, synchronous field access) and `lock()` (fire-and-forget local zeroize).
 
 ## Persistence model: two booleans, no enum
 
@@ -214,8 +215,8 @@ A vault is in one of three observable states, exposed as **two independent boole
 | `locked` | `persistent` | Meaning |
 |---|---|---|
 | `true` | _ignored_ | No in-memory vault. UI should show an unlock modal. |
-| `false` | `true` | Vault loaded from (or created into) IndexedDB. `pageSet` writes survive reload. |
-| `false` | `false` | Ephemeral in-memory vault. `pageSet` writes are lost on reload. |
+| `false` | `true` | Vault loaded from (or created into) IndexedDB. `pageSetBytes` writes survive reload. |
+| `false` | `false` | Ephemeral in-memory vault. `pageSetBytes` writes are lost on reload. |
 
 ```ts
 import { vault } from '@cyberdione/aegis-vault-web';
@@ -229,7 +230,7 @@ await vault.startEphemeral();             // → { locked: false, persistent: fa
 vault.lock();                             // → { locked: true,  persistent: false }
 ```
 
-There is no `mode` enum and no string state. Consumers that need to know whether their `pageSet` calls will persist should check `vault.persistent` before writing.
+There is no `mode` enum and no string state. Consumers that need to know whether their `pageSetBytes` calls will persist should check `vault.persistent` before writing.
 
 ## Naming: avoiding `anonymous`
 
@@ -401,12 +402,14 @@ cargo test
 
 ## Phases
 
-This repo delivers aegis-vault in phases. v0.2 is the current release.
+This repo delivers aegis-vault in phases.
 
 ### Shipped
 
 - **v0.1** — Rust crate + TS shim + React hooks, in-process backend only. Bootstrapped the project.
-- **v0.2** (current) — Vanilla `<aegis-vault-modal>` Web Component widget. Async API contract (`pageGet`, `identityOpen`, `IdentityHandle.sign` all `Promise`-returning). Transport-agnostic `VaultClient` interface. React modal reference implementation moved from library code into `docs/examples/` so the React subpath is purely headless hooks.
+- **v0.2** — Vanilla `<aegis-vault-modal>` Web Component widget. Async API contract (all cross-boundary calls `Promise`-returning). Transport-agnostic `VaultClient` interface. React modal reference implementation moved from library code into `docs/examples/` so the React subpath is purely headless hooks.
+- **v0.3** — Flattened repo layout (package at root) for git-URL installs.
+- **v0.4** (current) — Page values are `Uint8Array` (`pageGetBytes`/`pageSetBytes`/…), page storage moved to versioned binary blob formats, arbitrary page names, session capability unlock, ML-DSA-65 hybrid identity slot. Per-entry page storage (blob format v3) lands next: see CHANGELOG Unreleased.
 
 ### Future
 
