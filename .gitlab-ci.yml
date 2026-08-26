@@ -8,15 +8,14 @@
 #     (`publish:gitlab-registry`) authenticates to the GitLab package registry
 #     with the per-job CI_JOB_TOKEN — minted per job, short-lived, scoped to
 #     this project, and never persisted anywhere.
-#   - The verify jobs (rust / msrv / supply-chain / typescript /
-#     anonymous-guard) may run on any runner: their output is never shipped
-#     unverified — the publish job re-runs the full build → test → smoke chain
-#     itself before publishing.
-#   - The publish job is fail-closed pinned (via `tags: [fleet-publisher]`) to
-#     a trusted self-hosted runner the operator registers. Until such a runner
-#     exists the job can never start; it must NEVER land on a gitlab.com
-#     shared runner, because the CI_JOB_TOKEN it publishes with must not be
-#     exposed to shared infrastructure.
+#   - All jobs are tagged to the fleet's self-hosted group runner
+#     (`cyberdione-amd64-16gb-build`, `run_untagged: false` — the tags are
+#     what keep every job, verify and publish alike, OFF gitlab.com shared
+#     runners). Verify-job output is advisory; the publish job re-runs the
+#     full build → test → smoke chain itself before publishing.
+#   - The publish job's human gates are `when: manual` + protected `v*` tags.
+#     To isolate publishing onto a dedicated machine later, give that runner
+#     a distinct tag (e.g. `fleet-publisher`) and set it on the job.
 #   - OIDC trusted publishing / --provenance were evaluated and rejected for
 #     the npm lane; npm releases remain owner-local via scripts/release.sh.
 #     See README "Release policy", THREATMODEL "Supply chain and
@@ -25,6 +24,12 @@
 stages:
   - verify
   - publish
+
+# All jobs run on the fleet's self-hosted group runner. It has
+# `run_untagged: false`, so every job must carry its tag explicitly.
+default:
+  tags:
+    - cyberdione-amd64-16gb-build
 
 # --- verify -----------------------------------------------------------------
 
@@ -123,11 +128,12 @@ anonymous-guard:
 
 # Publish @cyberdione/harelock to the project-level GitLab npm registry.
 #
-# OPERATOR ACTION REQUIRED: this job is pinned by runner tag
-# `fleet-publisher` to a trusted self-hosted runner that the operator MUST
-# register/pin before this job can ever run. Fail-closed by design: with no
-# such runner the job stays pending forever — it must never land on a
-# gitlab.com shared runner.
+# Runs on the fleet's self-hosted group runner (inherits the default
+# `cyberdione-amd64-16gb-build` tag) — NEVER a gitlab.com shared runner,
+# because the CI_JOB_TOKEN it publishes with must not be exposed to shared
+# infrastructure. The human gates are `when: manual` + protected `v*` tags.
+# To isolate publishing onto a dedicated machine later, add a distinct tag
+# (e.g. `fleet-publisher`) to the chosen runner and set it here.
 publish:gitlab-registry:
   stage: publish
   image: node:22
@@ -135,8 +141,6 @@ publish:gitlab-registry:
   rules:
     - if: '$CI_COMMIT_TAG'
       when: manual
-  tags:
-    - fleet-publisher
   # pkg/ comes from the verified `rust` job's artifacts — this image has no
   # Rust/wasm-pack toolchain, so `npm run build:wasm` is NOT re-run here;
   # build:ts + integrity regenerate the TS output and manifest around the
