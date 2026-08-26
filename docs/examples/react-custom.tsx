@@ -16,8 +16,8 @@
  */
 
 import { useEffect, useState } from 'react';
-import { VaultProvider, useVault } from 'harelock/react';
-import type { IdentityHandleClient } from 'harelock';
+import { VaultProvider, useVault } from '@cyberdione/harelock/react';
+import type { IdentityHandleClient } from '@cyberdione/harelock';
 
 export function App() {
   return (

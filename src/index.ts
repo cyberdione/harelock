@@ -669,7 +669,7 @@ export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 
 /**
  * Singleton instance for apps that want one global vault. The default vault
- * used by `harelock/widget` and `harelock/react`.
+ * used by `@cyberdione/harelock/widget` and `@cyberdione/harelock/react`.
  *
  * Apps that need multiple isolated vault instances (rare; multi-vault is a
  * v2 feature) can construct their own `AegisVault` directly.

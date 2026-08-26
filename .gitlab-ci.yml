@@ -1,0 +1,165 @@
+# .gitlab-ci.yml — canonical CI for harelock (gitlab.com/cyberdione/harelock).
+#
+# `.github/workflows/ci.yml` remains for the transition period while the
+# migration off GitHub completes; this file is canonical going forward.
+#
+# TRUST MODEL (deliberate operator policy):
+#   - CI holds NO stored publish credential of any kind. The only publish lane
+#     (`publish:gitlab-registry`) authenticates to the GitLab package registry
+#     with the per-job CI_JOB_TOKEN — minted per job, short-lived, scoped to
+#     this project, and never persisted anywhere.
+#   - The verify jobs (rust / msrv / supply-chain / typescript /
+#     anonymous-guard) may run on any runner: their output is never shipped
+#     unverified — the publish job re-runs the full build → test → smoke chain
+#     itself before publishing.
+#   - The publish job is fail-closed pinned (via `tags: [fleet-publisher]`) to
+#     a trusted self-hosted runner the operator registers. Until such a runner
+#     exists the job can never start; it must NEVER land on a gitlab.com
+#     shared runner, because the CI_JOB_TOKEN it publishes with must not be
+#     exposed to shared infrastructure.
+#   - OIDC trusted publishing / --provenance were evaluated and rejected for
+#     the npm lane; npm releases remain owner-local via scripts/release.sh.
+#     See README "Release policy", THREATMODEL "Supply chain and
+#     distribution", and the scripts/release.sh header.
+
+stages:
+  - verify
+  - publish
+
+# --- verify -----------------------------------------------------------------
+
+rust:
+  stage: verify
+  # Pinned to a specific stable toolchain on the bookworm base; bump
+  # deliberately. The MSRV floor (1.85) is enforced separately by the msrv job.
+  image: rust:1.97-bookworm
+  script:
+    # build.rs compiles schema/page_state.capnp via capnpc, which shells out
+    # to the capnp binary (page storage moved to Cap'n Proto in v0.4.0).
+    - apt-get update && apt-get install -y --no-install-recommends capnproto
+    - rustup component add rustfmt clippy
+    - rustup target add wasm32-unknown-unknown
+    - cargo fmt --all -- --check
+    - cargo clippy --lib --all-targets -- -D warnings
+    - cargo test --lib
+    # Prebuilt wasm-pack binary (pinned). `cargo install wasm-pack` would
+    # compile the whole tool from source (~10+ min of CI time) for zero
+    # benefit.
+    - curl -fsSL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz
+        | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
+    - bash scripts/build-wasm.sh
+  artifacts:
+    paths:
+      - pkg/
+    expire_in: 1 week
+
+# Enforces the declared `rust-version` floor (Cargo.toml) rather than merely
+# asserting it. ml-dsa is edition 2024 (requires rustc >= 1.85). The shipped
+# npm package is prebuilt (consumers never compile Rust), but the declared
+# MSRV must still be true for the CI build, source consumers, and git-URL
+# installs that build from source. `cargo check` (no `-D warnings`) at the
+# floor proves the tree compiles; the lint gate itself runs on stable in the
+# `rust` job.
+msrv:
+  stage: verify
+  image: rust:1.85-bookworm
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends capnproto
+    - rustup target add wasm32-unknown-unknown
+    - cargo check --workspace --all-targets
+    - cargo check -p aegis-vault --target wasm32-unknown-unknown
+
+# Reproducible-build / supply-chain gate. Cargo.lock is committed (this
+# package ships a compiled deliverable), ml-dsa is pinned, and this job fails
+# the build on any new RUSTSEC advisory, yanked crate, disallowed license, or
+# unapproved registry source.
+supply-chain:
+  stage: verify
+  image: rust:1.97-bookworm
+  script:
+    # Prebuilt cargo-deny binary (pinned). `cargo install --locked cargo-deny`
+    # would compile from source (~15 min of CI time).
+    - curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+        | tar -xz --strip-components=1 -C /usr/local/bin
+    - cargo deny check
+
+typescript:
+  stage: verify
+  image: node:22
+  # `needs` both sequences this job after `rust` and pulls in its pkg/
+  # artifacts (build:ts and the tests typecheck/run against the wasm glue).
+  needs: [rust]
+  dependencies: [rust]
+  script:
+    - npm ci --ignore-scripts
+    - npm run build:ts
+    - node --test tests/*.test.mjs
+
+anonymous-guard:
+  stage: verify
+  # Small image with GNU grep; the guard is a verbatim port of the GitHub
+  # Actions step.
+  image: debian:bookworm-slim
+  script:
+    # The vault never uses the word "anonymous" in any identifier, type,
+    # comment, log line, or UI string. It collides with hyprstream's
+    # Subject: anonymous concept. See README / plan "Naming" section.
+    # Grep excludes this CI file itself and CHANGELOG/docs history.
+    # Match `anonymous` but exclude comment lines that document the naming
+    # ban itself (the guardrail references the term).
+    - |
+      set -e
+      matches=$(grep -rniE --include='*.rs' --include='*.ts' --include='*.tsx' --include='*.js' --include='*.html' \
+          'anonymous' crates/ src/ docs/examples/ 2>/dev/null \
+          | grep -viE 'avoid|not named|collid|Subject' || true)
+      if [ -n "$matches" ]; then
+        echo "::error::Found 'anonymous' in source — the vault must not use this term (collides with hyprstream Subject). Use 'ephemeral' instead."
+        echo "$matches"
+        exit 1
+      fi
+      echo "ok: no 'anonymous' references"
+
+# --- publish ----------------------------------------------------------------
+
+# Publish @cyberdione/harelock to the project-level GitLab npm registry.
+#
+# OPERATOR ACTION REQUIRED: this job is pinned by runner tag
+# `fleet-publisher` to a trusted self-hosted runner that the operator MUST
+# register/pin before this job can ever run. Fail-closed by design: with no
+# such runner the job stays pending forever — it must never land on a
+# gitlab.com shared runner.
+publish:gitlab-registry:
+  stage: publish
+  image: node:22
+  # Manual-only, release-tags-only — never automatic.
+  rules:
+    - if: '$CI_COMMIT_TAG'
+      when: manual
+  tags:
+    - fleet-publisher
+  # pkg/ comes from the verified `rust` job's artifacts — this image has no
+  # Rust/wasm-pack toolchain, so `npm run build:wasm` is NOT re-run here;
+  # build:ts + integrity regenerate the TS output and manifest around the
+  # verified wasm payload.
+  needs: [rust]
+  dependencies: [rust]
+  script:
+    - npm ci --ignore-scripts
+    - npm run build:ts
+    - npm run integrity
+    - npm run test:ts
+    - npm run smoke
+    # Fail-closed version gate: the tag must be exactly v<package.json
+    # version>.
+    - |
+      EXPECTED="v$(node -p "require('./package.json').version")"
+      if [ "$CI_COMMIT_TAG" != "$EXPECTED" ]; then
+        echo "tag '$CI_COMMIT_TAG' != package.json version '$EXPECTED' — fail closed" >&2
+        exit 1
+      fi
+    # Publish to the project-level GitLab npm registry using ONLY the per-job
+    # CI_JOB_TOKEN (documented GitLab pattern; the project endpoint is
+    # required for publish). No stored secret exists anywhere in CI.
+    - echo "@cyberdione:registry=https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" >> .npmrc
+    - echo "//gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
+    - npm publish

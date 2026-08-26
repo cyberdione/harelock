@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# scripts/release.sh — owner-local, interactive release gate for harelock.
+# scripts/release.sh — owner-local, interactive release gate for
+# @cyberdione/harelock — the **npm** publish lane.
 #
 # TRUST MODEL (deliberate operator policy):
-#   - Publish authority NEVER leaves the owner's machine. Releases are
-#     published locally and interactively by a maintainer with an existing
+#   - Publish authority for **npm** NEVER leaves the owner's machine. Releases
+#     are published locally and interactively by a maintainer with an existing
 #     `npm login` session (npm itself handles OTP/2FA interactively).
 #   - There is deliberately NO OIDC / trusted publishing, NO --provenance, and
 #     NO npm token (NPM_TOKEN / NODE_AUTH_TOKEN / automation token) anywhere
-#     in this project. Hosted CI runners are not trusted with publish
-#     authority; CI is verify-only.
+#     in this project. Hosted CI runners are not trusted with npm publish
+#     authority.
+#   - The **GitLab package registry** lane is separate: `publish:gitlab-registry`
+#     in `.gitlab-ci.yml` publishes the same scoped package using only the
+#     per-job CI_JOB_TOKEN, pinned to an operator-registered self-hosted
+#     runner (tag `fleet-publisher`), manual-only on release tags. CI holds no
+#     stored credential for either registry.
 #   - Verifiability comes instead from: signed git tags (`git tag -v`), the
 #     byte-level dist/integrity.json manifest, and reproducible rebuilds from
 #     the signed tag (see README "Verifying a release").
@@ -140,8 +146,8 @@ echo "==> Tarball: $TARBALL"
 sha256sum "$TARBALL"
 
 # --- 5. Publish dry-run (always) ---------------------------------------------
-echo "==> npm publish --dry-run --tag $DIST_TAG"
-npm publish --dry-run --tag "$DIST_TAG"
+echo "==> npm publish --dry-run --access public --tag $DIST_TAG"
+npm publish --dry-run --access public --tag "$DIST_TAG"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "==> --dry-run: stopping before the real publish. Nothing was published."
@@ -156,9 +162,12 @@ case "$REPLY" in
   *) echo "Aborted — nothing was published."; exit 1 ;;
 esac
 
-# Unscoped package: no --access needed. No --provenance by deliberate policy
-# (see header). npm handles OTP/2FA interactively against the owner's existing
-# `npm login` session; this script never touches a credential.
-echo "==> npm publish --tag $DIST_TAG"
-npm publish --tag "$DIST_TAG"
+# Scoped package (@cyberdione/harelock): --access public is required (npm
+# defaults scoped packages to restricted). The same access is set in
+# package.json `publishConfig`; both are belt-and-braces. No --provenance by
+# deliberate policy (see header). npm handles OTP/2FA interactively against
+# the owner's existing `npm login` session; this script never touches a
+# credential.
+echo "==> npm publish --access public --tag $DIST_TAG"
+npm publish --access public --tag "$DIST_TAG"
 echo "==> Published $NAME@$VERSION (dist-tag: $DIST_TAG)."

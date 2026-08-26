@@ -14,8 +14,8 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import 'harelock/widget';
-import { vault, type IdentityHandleClient } from 'harelock';
+import '@cyberdione/harelock/widget';
+import { vault, type IdentityHandleClient } from '@cyberdione/harelock';
 
 // React doesn't know about our custom element's props/events by default.
 // A minimal declaration lets TypeScript accept <aegis-vault-modal /> in JSX.

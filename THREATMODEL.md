@@ -152,7 +152,7 @@ Serve the aegis-vault wasm + unlock widget at a separate origin (e.g. `vault.cyb
 
 Communication happens over `postMessage`, so every `handle.sign(bytes)` call is an RPC round-trip. The host page sees only `{ signature }` results, never key material. **This is the same architecture Stripe Elements, Plaid Link, Google Sign-In, and PayPal credential prompts use for exactly this reason.**
 
-Phase D requires a deployment change (a new origin) but no API change. Consumer code written against `VaultClient` today will work unchanged — only the import line changes from `harelock` to `harelock/iframe-host`.
+Phase D requires a deployment change (a new origin) but no API change. Consumer code written against `VaultClient` today will work unchanged — only the import line changes from `@cyberdione/harelock` to `@cyberdione/harelock/iframe-host`.
 
 ### Phase B — Wanix worker isolation
 Run the vault Rust core as a WASI binary inside a Wanix worker process. Even within a single origin, the main thread and the vault have separate WebAssembly linear memories. `Phase B + Phase D` combined is the strongest deployment: a cross-origin iframe containing a Wanix worker, isolated at both boundaries.
@@ -195,7 +195,7 @@ KDF parameters are deliberately tuned to take ~500ms-1s on a midrange laptop in 
 
 ## Supply chain and distribution
 
-The npm package `harelock` is **prebuilt**: compiled JS
+The npm package `@cyberdione/harelock` is **prebuilt**: compiled JS
 (`dist/`) and wasm-bindgen output (`pkg/`) are included in the published
 tarball, so a consumer's `npm install` never compiles Rust or runs `wasm-pack`,
 `capnproto`, or `tsc`. There is no `prepare`/install lifecycle hook. This
@@ -214,12 +214,18 @@ itself handles OTP/2FA interactively against the maintainer's existing
 > **CI-vendor OIDC / trusted publishing was evaluated and deliberately
 > rejected.** There is no OIDC token exchange, no `--provenance`, and no npm
 > token (`NPM_TOKEN`/`NODE_AUTH_TOKEN`) anywhere in this project. Hosted CI
-> runners are not trusted with publish authority: a CI compromise must never
-> be able to mutate the registry. CI is therefore **verify-only** — it builds,
-> lints, tests, and packs (release tags included), but no workflow can
-> publish. The trade-off accepted: no Sigstore provenance attestations;
-> verifiability instead comes from signed tags + reproducible rebuilds
-> compared against the byte-level manifest below.
+> runners are not trusted with npm publish authority: a CI compromise must
+> never be able to mutate the npm registry. The trade-off accepted: no
+> Sigstore provenance attestations; verifiability instead comes from signed
+> tags + reproducible rebuilds compared against the byte-level manifest below.
+
+The **GitLab package registry lane** is the one deliberate CI publish path
+(`publish:gitlab-registry` in `.gitlab-ci.yml`): it authenticates with the
+per-job, short-lived `CI_JOB_TOKEN` only — no stored credential exists — and
+is fail-closed pinned to an operator-registered trusted self-hosted runner
+(tag `fleet-publisher`), manual-only, tag-only. Until the operator registers
+such a runner the job can never start; it must never land on a shared runner.
+All other CI jobs are **verify-only** and may run anywhere.
 
 Integrity and distribution controls (defense in depth):
 

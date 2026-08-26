@@ -1,11 +1,14 @@
 {
-  "name": "harelock",
+  "name": "@cyberdione/harelock",
   "version": "0.5.0",
   "description": "Encrypted browser identity vault — passphrase + WebAuthn-PRF, AES-256-GCM at rest, HSM-shaped per-purpose Ed25519 signing slots. Vanilla core + Web Component widget + optional framework adapters.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cyberdione/harelock.git"
+    "url": "git+https://gitlab.com/cyberdione/harelock.git"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "type": "module",
   "main": "./dist/index.js",

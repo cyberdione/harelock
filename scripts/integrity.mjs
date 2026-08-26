@@ -46,7 +46,7 @@ const pkgVersion = JSON.parse(await readFile(join(PKG_ROOT, 'package.json'), 'ut
 const manifest = {
   algorithm: 'sha256',
   encoding: 'base64url-sri',
-  package: 'harelock',
+  package: '@cyberdione/harelock',
   generatedForVersion: pkgVersion,
   coverage: 'Every file shipped by `npm pack` except this manifest (dist/integrity.json is self-excluded). Includes package.json and LICENSE.',
   note: 'Verify with scripts/verify-integrity.mjs. The verifier fails on any missing, unexpected, or mismatched payload file.',

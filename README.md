@@ -26,8 +26,24 @@ Aegis-vault fixes both:
 
 ## Install
 
+The package is **`@cyberdione/harelock`**, published to two registries — both
+serve the same signed-tag-verified tarballs (see
+[Verifying a release](#verifying-a-release)).
+
+**GitLab package registry** (canonical — this is where CI publishes):
+
 ```bash
-npm install harelock
+# .npmrc — point the @cyberdione scope at the GitLab registry (once per project)
+echo "@cyberdione:registry=https://gitlab.com/api/v4/packages/npm/" >> .npmrc
+
+npm install @cyberdione/harelock
+```
+
+**npm** (once published there — owner-local lane, see
+[Release policy](#release-policy)):
+
+```bash
+npm install @cyberdione/harelock
 ```
 
 The npm package ships **prebuilt** — compiled JavaScript (`dist/`) and the
@@ -37,45 +53,60 @@ wasm-bindgen output (`pkg/`) are included in the tarball. Installing it does
 
 **Production (`latest`) does not exist yet.** There is no published `latest`
 dist-tag and no production release. A future production release requires a
-separately reviewed new version + a signed `vX.Y.Z` tag, published locally by
-a maintainer (see [Release policy](#release-policy)); until then, consume a
+separately reviewed new version + a signed `vX.Y.Z` tag, published via one of
+the two lanes (see [Release policy](#release-policy)); until then, consume a
 prerelease for integration only.
 
 ```jsonc
 // package.json — when a production release exists, pin exact, never a range:
-// "harelock": "0.5.0"
+// "@cyberdione/harelock": "0.5.0"
 // (no exact production version is published yet)
 ```
 
 ### Pre-release / integration consumption
 
-There is **no registry staging lane** — prereleases are not published to npm.
-Pre-release consumption is via:
+There is **no registry staging lane** — prereleases are not published to
+either registry. Pre-release consumption is via:
 
 - **Packed tarballs.** Run `npm pack` from a reviewed, CI-green checkout (or
   use a tarball a maintainer packed with `scripts/release.sh --tag staging`),
   then install the tarball directly. Do not use in production.
   ```bash
-  npm install /path/to/harelock-<version>.tgz
+  npm install /path/to/cyberdione-harelock-<version>.tgz
   ```
 - **Git refs for local development.** For development against a sibling clone,
   use `npm link` after running `npm run build` locally (which *does* need the
   Rust + capnproto toolchain — see [Build from source](#build-from-source)).
 
-> Git-URL installs (`github:cyberdione/harelock#…`) are **not** a supported
+> Git-URL installs (`gitlab:cyberdione/harelock#…`) are **not** a supported
 > consumer path: the published artifact is the prebuilt tarball.
 
 ### Release policy
 
-Releases are published **locally by a maintainer, interactively (npm handles
-2FA/OTP at publish time)**, via `scripts/release.sh` — never from CI. There is
-deliberately **no OIDC, no trusted publishing, no `--provenance`, and no npm
-token** anywhere in this project: publish authority never leaves the
-maintainer's machine, and CI is verify-only (release tags `v*` get the same
-verify-only CI run as any other push). A production release additionally
-requires HEAD to be a signed `vX.Y.Z` tag whose version matches `package.json`
-exactly — `scripts/release.sh` verifies the signature with `git tag -v` and
-fails closed on any mismatch.
+`@cyberdione/harelock` is dual-published under the same scoped name to two
+registries, via two lanes:
+
+- **GitLab package registry** (canonical) — the `publish:gitlab-registry` job
+  in `.gitlab-ci.yml`. It runs **only on release tags and only when triggered
+  manually**, is pinned by runner tag (`fleet-publisher`) to a trusted
+  self-hosted runner the operator registers, and authenticates with the
+  per-job, short-lived `CI_JOB_TOKEN` — **no stored CI credential of any kind
+  exists**. Until such a runner is registered the job can never start
+  (fail-closed by design). The job re-runs the full
+  build → test → smoke chain and requires the tag to equal
+  `v` + `package.json`'s version exactly before publishing.
+- **npm** — published **locally by a maintainer, interactively (npm handles
+  2FA/OTP at publish time)**, via `scripts/release.sh` — never from CI. For
+  npm there is deliberately **no OIDC, no trusted publishing, no
+  `--provenance`, and no npm token** anywhere in this project: npm publish
+  authority never leaves the maintainer's machine. A production release
+  additionally requires HEAD to be a signed `vX.Y.Z` tag whose version matches
+  `package.json` exactly — `scripts/release.sh` verifies the signature with
+  `git tag -v` and fails closed on any mismatch.
+
+All other CI (both `.gitlab-ci.yml` and, during the transition,
+`.github/workflows/ci.yml`) is verify-only: release tags `v*` get the same
+verify-only run as any other push.
 
 ### Verifying a release
 
@@ -97,8 +128,8 @@ authority (see [Release policy](#release-policy)):
    ```bash
    git checkout vX.Y.Z
    npm ci --ignore-scripts && npm run build
-   npm pack harelock@<version>   # download the published tarball (or use a local tgz)
-   tar -xzf harelock-<version>.tgz -C /tmp/pkg
+   npm pack @cyberdione/harelock@<version>   # download the published tarball (or use a local tgz)
+   tar -xzf cyberdione-harelock-<version>.tgz -C /tmp/pkg
    diff dist/integrity.json /tmp/pkg/package/dist/integrity.json
    ```
 3. **`dist/integrity.json`** — a SHA-256 manifest of every shipped file
@@ -108,9 +139,9 @@ authority (see [Release policy](#release-policy)):
    It fails on any missing, unexpected, or mismatched payload file:
    ```bash
    # from a checkout of the source at the version you installed:
-   git clone https://github.com/cyberdione/harelock && cd harelock
+   git clone https://gitlab.com/cyberdione/harelock && cd harelock
    git checkout vX.Y.Z   # the signed tag for the installed version
-   node scripts/verify-integrity.mjs /path/to/consumer/node_modules/harelock
+   node scripts/verify-integrity.mjs /path/to/consumer/node_modules/@cyberdione/harelock
    # — or, against a freshly unpacked tarball:
    tar -xzf <tarball> -C /tmp/pkg && node scripts/verify-integrity.mjs /tmp/pkg/package
    ```
@@ -122,8 +153,8 @@ Drop the element into your HTML and listen for its events. Works in plain HTML, 
 ```html
 <script type="module">
   // Side-effect import: registers <aegis-vault-modal>
-  import 'harelock/widget';
-  import { vault } from 'harelock';
+  import '@cyberdione/harelock/widget';
+  import { vault } from '@cyberdione/harelock';
 
   const modal = document.querySelector('aegis-vault-modal');
   modal.addEventListener('aegis-vault-unlocked', async (ev) => {
@@ -145,7 +176,7 @@ See [`docs/examples/vanilla.html`](docs/examples/vanilla.html) for a complete ru
 For full control over the modal UX, skip the widget and talk to the core API directly:
 
 ```ts
-import { vault } from 'harelock';
+import { vault } from '@cyberdione/harelock';
 
 // 1. Check if a vault exists; if not, create one.
 if (!(await vault.exists())) {
@@ -180,8 +211,8 @@ See [`docs/examples/vanilla-headless.html`](docs/examples/vanilla-headless.html)
 React consumers can either use the widget directly inside JSX (React treats lowercase tags as custom elements):
 
 ```tsx
-import 'harelock/widget';
-import { vault } from 'harelock';
+import '@cyberdione/harelock/widget';
+import { vault } from '@cyberdione/harelock';
 
 function App() {
   return (
@@ -196,7 +227,7 @@ function App() {
 Or build a custom modal with the headless `useVault()` hook:
 
 ```tsx
-import { VaultProvider, useVault } from 'harelock/react';
+import { VaultProvider, useVault } from '@cyberdione/harelock/react';
 
 function App() {
   return (
@@ -232,7 +263,7 @@ A vault is in one of three observable states, exposed as **two independent boole
 | `false` | `false` | Ephemeral in-memory vault. `pageSet` writes are lost on reload. |
 
 ```ts
-import { vault } from 'harelock';
+import { vault } from '@cyberdione/harelock';
 
 vault.subscribe(({ locked, persistent }) => {
   console.log({ locked, persistent });
@@ -380,7 +411,7 @@ Any non-empty UTF-8 page name up to 255 bytes is valid. The conventional names a
                     │
                     ▼
 ┌─────────────────────────────────────────────┐
-│  harelock (vanilla core)                    │
+│  @cyberdione/harelock (vanilla core)       │
 │  - AegisVault (locked / persistent)         │
 │  - IndexedDB I/O                            │
 │  - BroadcastChannel tab sync                │
@@ -408,7 +439,7 @@ contributors cutting a release or developing the library. It requires Rust,
 `wasm-pack`, and `capnproto`.
 
 ```bash
-git clone https://github.com/cyberdione/harelock
+git clone https://gitlab.com/cyberdione/harelock
 cd harelock
 
 npm install            # dev deps only — no prepare hook, no toolchain run

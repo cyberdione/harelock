@@ -13,11 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed — package renamed (BREAKING for consumers)
 - **The npm package is renamed `@cyberdione/aegis-vault-web` →
-  `harelock`** (unscoped); the repository moved to
-  `github.com/cyberdione/harelock`. Update your dependency and every import
-  specifier (`harelock`, `harelock/widget`, `harelock/react`,
-  `harelock/types`, `harelock/webauthn`). Subpath exports and the API surface
-  are otherwise unchanged.
+  `@cyberdione/harelock`** and is **dual-published** under that same scoped
+  name to both the GitLab package registry (canonical) and npm. The canonical
+  repository moved to `gitlab.com/cyberdione/harelock`. Update your dependency
+  and every import specifier (`@cyberdione/harelock`,
+  `@cyberdione/harelock/widget`, `@cyberdione/harelock/react`,
+  `@cyberdione/harelock/types`, `@cyberdione/harelock/webauthn`). Subpath
+  exports and the API surface are otherwise unchanged.
 - **Deliberate non-renames — on-disk storage identity is unchanged.** The
   Rust crate stays `aegis-vault` (and everything derived from it:
   `crates/aegis-vault/`, `pkg/aegis_vault*.js/wasm`), and the runtime storage
@@ -49,6 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registry staging prereleases no longer exist — pre-release consumption is
   via `npm pack` tarballs or git refs. See README "Release policy" and
   THREATMODEL "Supply chain and distribution".
+- `.gitlab-ci.yml`: **GitLab CI — verify + GitLab-registry publish lane.** The
+  five verify jobs are ported from `.github/workflows/ci.yml` (rust
+  fmt/clippy/test/wasm, MSRV 1.85, cargo-deny supply-chain, typescript,
+  anonymous-guard), and `publish:gitlab-registry` publishes
+  `@cyberdione/harelock` to the project-level GitLab npm registry using only
+  the per-job `CI_JOB_TOKEN` (no stored CI credential exists). The publish job
+  is manual-only, tag-only, fail-closed on tag ↔ `package.json` version
+  mismatch, and pinned by runner tag (`fleet-publisher`) to an
+  operator-registered trusted self-hosted runner — until one is registered it
+  can never start (it must never land on a shared runner). GitLab CI is
+  canonical going forward; `.github/workflows/ci.yml` remains for the
+  transition period.
 
 ### Changed — page API revision (BREAKING rename + additive features)
 - **Renamed: the vestigial `Bytes` suffix is gone.** `pageGetBytes` →
@@ -174,7 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes are detected). The verifier (`scripts/verify-integrity.mjs`) now
   fails on **missing, unexpected, or mismatched** payload files, comparing the
   actual installed/extracted tree (not just the allowlist).
-- `repository.url` normalized to `git+https://github.com/cyberdione/aegis-vault.git`
+- `repository.url` normalized to `git+https://gitlab.com/cyberdione/harelock.git`
   (the canonical form npm rewrites during packing), so source == packed bytes.
 - `scripts/build-wasm.sh` header corrected: it is a contributor/CI build
   script only; consumers never rebuild or invoke an install hook.
