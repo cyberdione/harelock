@@ -97,15 +97,20 @@ production.
 `@cyberdione/harelock` is dual-published under the same scoped name to two
 registries, via two lanes:
 
-- **GitLab package registry** (canonical) — the `publish:gitlab-registry` job
-  in `.gitlab-ci.yml`. It runs **only on release tags and only when triggered
-  manually**, is pinned by runner tag (`fleet-publisher`) to a trusted
-  self-hosted runner the operator registers, and authenticates with the
-  per-job, short-lived `CI_JOB_TOKEN` — **no stored CI credential of any kind
-  exists**. Until such a runner is registered the job can never start
-  (fail-closed by design). The job re-runs the full
-  build → test → smoke chain and requires the tag to equal
-  `v` + `package.json`'s version exactly before publishing.
+- **GitLab package registry** (canonical) — the `publish:gitlab-registry`
+  and `publish:gitlab-registry-staging` jobs in `.gitlab-ci.yml`. Both run
+  **only when triggered manually** (production: release tags only, with a
+  fail-closed tag ↔ `package.json` version gate; staging: `main` pipelines
+  only), run on the fleet's self-hosted runners (never gitlab.com shared
+  runners — the `CI_JOB_TOKEN` they publish with must not be exposed to
+  shared infrastructure), and authenticate with the per-job, short-lived
+  `CI_JOB_TOKEN` — **no stored CI credential of any kind exists**. Each job
+  re-runs the full build → test → smoke chain before publishing.
+  - **Operational rule — publish production first.** The registries point
+    `latest` at the *first* version a package ever publishes, even when that
+    publish used `--tag staging`. If a staging prerelease ever goes out
+    before `v0.5.0`, repair afterwards with the dist-tag API
+    (`PUT /projects/:id/packages/npm/-/package/@cyberdione%2Fharelock/dist-tags/latest`).
 - **npm** — published **locally by a maintainer, interactively (npm handles
   2FA/OTP at publish time)**, via `scripts/release.sh` — never from CI. For
   npm there is deliberately **no OIDC, no trusted publishing, no
