@@ -40,21 +40,24 @@ export class TypedPage<T> {
   ) {}
 
   async get(key: string): Promise<T | null> {
-    const bytes = await this.vault.pageGetBytes(this.name, key);
+    const bytes = await this.vault.pageGet(this.name, key);
     return bytes ? this.codec.decode(bytes) : null;
   }
 
   async set(key: string, value: T): Promise<void> {
-    await this.vault.pageSetBytes(this.name, key, this.codec.encode(value));
+    await this.vault.pageSet(this.name, key, this.codec.encode(value));
   }
 
-  async delete(key: string): Promise<void> {
-    await this.vault.pageDeleteBytes(this.name, key);
+  /** Returns `true` if an entry was actually removed. */
+  async delete(key: string): Promise<boolean> {
+    return this.vault.pageDelete(this.name, key);
   }
 
   async entries(): Promise<Record<string, T>> {
-    const raw = await this.vault.pageEntriesBytes(this.name);
-    const result: Record<string, T> = {};
+    const raw = await this.vault.pageEntries(this.name);
+    // Null-prototype accumulator — entry keys are attacker-controlled
+    // strings and must never collide with Object.prototype members.
+    const result: Record<string, T> = Object.create(null);
     for (const [k, v] of Object.entries(raw)) {
       result[k] = this.codec.decode(v);
     }

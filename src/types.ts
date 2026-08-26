@@ -67,10 +67,46 @@ export interface VaultClient {
   delete(): Promise<void>;
 
   // ── Pages (async — RTT in iframe mode, microtask in process mode) ────────
-  pageGetBytes(name: string, key: string): Promise<Uint8Array | null>;
-  pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void>;
-  pageDeleteBytes(name: string, key: string): Promise<void>;
-  pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>>;
+  /**
+   * Look up a key in a page. Returns `null` for absent keys or unloaded
+   * pages. Throws `Error('Vault is locked')` when locked.
+   */
+  pageGet(name: string, key: string): Promise<Uint8Array | null>;
+  /** Set a key in a page. Throws `Error('Vault is locked')` when locked. */
+  pageSet(name: string, key: string, value: Uint8Array): Promise<void>;
+  /**
+   * Delete a key from a page. Resolves `true` if an entry was actually
+   * removed, `false` for a no-op delete. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  pageDelete(name: string, key: string): Promise<boolean>;
+  /**
+   * All entries in a page as a null-prototype map (prototype-pollution safe).
+   * Empty for absent / unloaded pages. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  pageEntries(name: string): Promise<Record<string, Uint8Array>>;
+  /**
+   * Names of all pages currently loaded in memory. Maximally blind
+   * enumeration: sourced ONLY from the unlocked in-memory state — there is
+   * no at-rest page index, and this discloses nothing beyond what an
+   * unlocked caller could already read via `pageGet`/`pageEntries`.
+   * Throws `Error('Vault is locked')` when locked.
+   */
+  pages(): Promise<string[]>;
+  /**
+   * Entry keys of a loaded page; empty array for an unknown page. Same
+   * blinding rationale as `pages()` — in-memory only, no new at-rest
+   * disclosure. Throws `Error('Vault is locked')` when locked.
+   */
+  pageKeys(name: string): Promise<string[]>;
+  /**
+   * Subscribe to page changes. The listener fires with the page name after
+   * a successful local `pageSet`/`pageDelete` (including ephemeral writes)
+   * and when another tab reports a change to that page. Returns an
+   * unsubscribe function.
+   */
+  onPageChanged(listener: (name: string) => void): () => void;
 
   // ── Identity ──────────────────────────────────────────────────────────────
   identityOpen(purpose: string): Promise<IdentityHandleClient>;

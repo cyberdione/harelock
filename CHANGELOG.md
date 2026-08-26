@@ -9,6 +9,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — page API revision (BREAKING rename + additive features)
+- **Renamed: the vestigial `Bytes` suffix is gone.** `pageGetBytes` →
+  `pageGet`, `pageSetBytes` → `pageSet`, `pageDeleteBytes` → `pageDelete`,
+  `pageEntriesBytes` → `pageEntries` — on both the wasm-bindgen surface and
+  the TS `VaultClient` / `AegisVault` / `TypedPage`. Values remain
+  `Uint8Array`; only the names changed.
+- **`pageDelete` now resolves `boolean`** on `VaultClient` — `true` when an
+  entry was actually removed (the wasm core already reported this; the shim
+  now plumbs it through). `TypedPage.delete` returns it too.
+- **Locked reads throw.** `pageGet`, `pageEntries`, `pages`, and `pageKeys`
+  throw `Error('Vault is locked')` when locked, symmetric with writes —
+  previously reads silently returned `null` / `{}`.
+- **Prototype-safe entry maps.** `pageEntries` (and `TypedPage.entries()`)
+  return null-prototype objects, so entry keys can never collide with
+  `Object.prototype` members. Declared types are unchanged
+  (`Record<string, Uint8Array>` / `Record<string, T>`).
+
+### Added — blind page enumeration + change notification
+- `pages(): Promise<string[]>` — names of all pages currently loaded in
+  memory. `pageKeys(name): Promise<string[]>` — entry keys of a loaded page
+  (empty array for an unknown page). Both are **maximally blind**: sourced
+  only from the unlocked in-memory state, no at-rest index is created, and
+  they disclose nothing beyond what an unlocked caller could already read
+  via `pageGet`/`pageEntries`. New wasm exports: `pageNames()`, `pageKeys(name)`.
+- `onPageChanged(listener): () => void` — fires with the page name after a
+  successful local `pageSet`/`pageDelete` (ephemeral writes included; they
+  still skip IDB and the broadcast) and when another tab reports a change
+  to that page. The BroadcastChannel `invalidate` message now carries the
+  page name (`{type:'invalidate', page}`); the generic state `notify()`
+  behavior is unchanged for backward compat.
+
+### Changed — `exists()` no longer initializes wasm
+- `exists()` only needs the IDB `meta-v1` key check, so it no longer awaits
+  wasm init — probing for an existing vault skips the wasm startup cost.
+
+### Changed — per-entry page storage (blob format v3, breaking at rest, auto-migrated)
+- **Each page entry is now its own AEAD-sealed IDB record.** Previously every
+  write re-serialized and re-encrypted the whole page (blob format v2), so a
+  single-key write cost O(page) and a session with a stale in-memory page
+  could clobber the entire stored page on its first write. Writes are now
+  O(entry), and a stale session can damage at most the entries it actually
+  wrote.
+- Record layout: `page-v3:<pageName>:<hex(entry_id)>` where
+  `entry_id = HMAC-SHA256(page_subkey, "aegis-entry-id-v3\0" || entry_key)`.
+  Entry keys live **inside the ciphertext** (payload is
+  `[key_len][key][value]`); only the blinded id is cleartext, so per-entry
+  storage does not leak entry names. The AAD binds (page name, blinded id,
+  per-entry counter), and a post-decrypt check verifies the payload key
+  hashes to the header's id — records cannot be relocated across entries or
+  pages.
+- Counters are now **per entry** (were per page). v2 pages migrate on unlock:
+  every entry inherits the v2 page counter as its baseline, each entry is
+  re-persisted as a v3 record, and the v2 blob is deleted. The migration is
+  idempotent and crash-safe (the v2 blob is deleted only after all its v3
+  records are written).
+- Rollback granularity shrinks from whole-page to per-entry. Counter
+  monotonicity across sessions (high-water enforcement) remains a future
+  sync-layer concern — unchanged posture, smaller unit.
+
+### Changed — wasm API
+- Added `pageEncryptEntry(name, key)`, `pageLoadEntry(name, blob)`, and
+  `pageEntryRecordId(name, key)`. `pageEncryptEntry` fails closed if the
+  entry is not in memory — persisting an entry the vault never loaded is a
+  caller bug.
+- `pageDelete` (then `pageDeleteBytes`) now returns whether an in-memory
+  entry was actually removed; the shim persists the IDB record deletion
+  **only** in that case, so a session cannot delete the record of an entry
+  it never loaded (fail-closed, symmetric with `pageEncryptEntry`). Deleting
+  a key that was never set remains a silent no-op, so idempotent consumer
+  deletes keep working.
+- **Removed `pageEncrypt`** (v2 whole-page writer) from the JS-facing
+  surface. `pageLoad` remains as the v2 migration reader. `pageGet` /
+  `pageSet` / `pageEntries` (renamed from their `*Bytes` forms — see above)
+  are otherwise unchanged.
+- Entry keys are now validated: non-empty, ≤255 UTF-8 bytes.
+
+### Added — TS test harness
+- `src/page-records.ts` extracts the IDB record-key scheme (classification,
+  parsing, construction) as pure functions; `tests/page-records.test.mjs`
+  covers them with `node:test` against the built output — including page
+  names containing `:` and malformed-record rejection. Wired as
+  `npm run test:ts` and a CI step in the `typescript` job. This is the
+  project's first TS-side test coverage.
+
 ### Changed — prebuilt browser package (packaging only, no API change)
 - `@cyberdione/aegis-vault-web` now ships **prebuilt** JS + WASM. The `prepare`
   lifecycle hook (which ran the full Rust / `wasm-pack` / capnproto build at

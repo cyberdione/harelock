@@ -123,6 +123,9 @@ jobs:
       - name: tsc
         run: npm run build:ts
 
+      - name: node --test (shim unit tests)
+        run: node --test tests/*.test.mjs
+
   anonymous-guard:
     name: anonymous-guard
     runs-on: ubuntu-latest

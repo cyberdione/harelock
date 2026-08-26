@@ -13,7 +13,10 @@
  *
  * The Rust core has no notion of "mode" or persistence. This shim is
  * responsible for:
- *   - reading/writing the meta blob and per-page blobs to IDB
+ *   - reading/writing the meta blob and per-entry page records to IDB
+ *     (v3 storage: one AEAD-sealed record per entry, addressed by blinded
+ *     record id — see crates/aegis-vault/src/page.rs)
+ *   - migrating legacy v2 whole-page blobs to v3 records on unlock
  *   - tracking `locked` and `persistent` boolean state
  *   - notifying other tabs when the vault state changes
  *   - wrapping synchronous wasm methods in async contracts so the iframe
@@ -37,6 +40,15 @@ import type {
   IdentityHandleClient,
 } from './types.js';
 
+import {
+  LEGACY_PAGE_KEY_PREFIX,
+  entryRecordKey,
+  entryRecordPageName,
+  isEntryRecord,
+  isLegacyPageRecord,
+  legacyPageName,
+} from './page-records.js';
+
 export type {
   VaultClient,
   VaultState,
@@ -55,7 +67,6 @@ const VAULT_DB = 'aegis-vault';
 const VAULT_STORE = 'vault';
 const META_KEY = 'meta-v1';
 const CAPABILITY_KEY = 'capability-v1';
-const PAGE_KEY_PREFIX = 'page:';
 
 let _db: IDBDatabase | null = null;
 
@@ -105,22 +116,66 @@ async function idbPut(key: string, blob: Uint8Array): Promise<void> {
   });
 }
 
-async function idbGetAllPages(): Promise<Map<string, Uint8Array>> {
+async function idbGetAllRecords(): Promise<IdbRecord[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(VAULT_STORE, 'readonly');
     const req = tx.objectStore(VAULT_STORE).getAll();
-    req.onsuccess = () => {
-      const result = new Map<string, Uint8Array>();
-      for (const r of (req.result as IdbRecord[])) {
-        if (r.key.startsWith(PAGE_KEY_PREFIX)) {
-          result.set(r.key.slice(PAGE_KEY_PREFIX.length), r.blob);
-        }
-      }
-      resolve(result);
-    };
+    req.onsuccess = () => resolve(req.result as IdbRecord[]);
     req.onerror = () => reject(req.error);
   });
+}
+
+/**
+ * Load every persisted page into the freshly unlocked wasm vault, migrating
+ * legacy v2 whole-page blobs to v3 per-entry records.
+ *
+ * Order matters: v2 blobs load first, then v3 records override (a v3 record
+ * is always at least as recent as the v2 baseline it migrated from). After a
+ * v2 page loads, each entry is re-persisted as a `page-v3:` record and the
+ * v2 blob is deleted — so the migration completes exactly once and is safe to
+ * re-run after a crash (a half-migrated page simply migrates again; the v2
+ * blob is deleted only after all its v3 records are written).
+ *
+ * Corrupted blobs/records are skipped silently so one bad record can never
+ * block unlock.
+ */
+async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
+  const records = await idbGetAllRecords();
+  const v2Pages: string[] = [];
+
+  for (const r of records) {
+    if (isLegacyPageRecord(r.key)) {
+      const name = legacyPageName(r.key);
+      try {
+        v.pageLoad(name, r.blob);
+        v2Pages.push(name);
+      } catch (_e) {
+        // corrupted v2 page blob — skip
+      }
+    }
+  }
+  for (const r of records) {
+    if (isEntryRecord(r.key)) {
+      const name = entryRecordPageName(r.key);
+      if (name === null) continue; // malformed record key — skip
+      try {
+        v.pageLoadEntry(name, r.blob);
+      } catch (_e) {
+        // corrupted / inconsistent v3 record — skip
+      }
+    }
+  }
+
+  for (const name of v2Pages) {
+    const entries = v.pageEntries(name) as Record<string, Uint8Array>;
+    for (const key of Object.keys(entries)) {
+      const id = v.pageEntryRecordId(name, key);
+      const blob = v.pageEncryptEntry(name, key);
+      await idbPut(entryRecordKey(name, id), blob);
+    }
+    await idbDelete(LEGACY_PAGE_KEY_PREFIX + name);
+  }
 }
 
 async function idbDelete(key: string): Promise<void> {
@@ -151,8 +206,9 @@ let _wasmReady: Promise<void> | null = null;
 
 /**
  * Initialize the wasm module. Idempotent — safe to call multiple times.
- * Consumers normally don't call this directly; `AegisVault.exists()` /
- * `unlock` / `create` / `startEphemeral` will trigger init on first use.
+ * Consumers normally don't call this directly; `unlock` / `create` /
+ * `startEphemeral` will trigger init on first use. (`exists()` only checks
+ * IDB and intentionally does not init wasm.)
  *
  * @param wasmUrl Optional explicit URL for the `.wasm` binary. Pass this
  *   when the module is loaded as a bundled IIFE (where `import.meta.url`
@@ -259,6 +315,7 @@ export class AegisVault implements VaultClient {
   private inner: WasmVault | null = null;
   private _state: VaultState = { locked: true, persistent: false };
   private listeners = new Set<VaultStateListener>();
+  private pageListeners = new Set<(name: string) => void>();
   private channel: BroadcastChannel | null = null;
 
   constructor() {
@@ -266,10 +323,13 @@ export class AegisVault implements VaultClient {
       this.channel = new BroadcastChannel(TAB_SYNC_CHANNEL);
       this.channel.addEventListener('message', (ev) => {
         // Cross-tab notification: another tab unlocked, locked, or wrote.
-        // For v0.2, we emit a generic state change so consumers can refetch
-        // their pages. v0.3 will carry page-level deltas.
+        // The generic state notify() is kept for backward compat; when the
+        // message carries a page name, page listeners fire too.
         if (ev.data?.type === 'invalidate') {
           this.notify();
+          if (typeof ev.data.page === 'string') {
+            this.notifyPage(ev.data.page);
+          }
         }
       });
     }
@@ -310,15 +370,37 @@ export class AegisVault implements VaultClient {
     }
   }
 
-  private broadcast(): void {
-    this.channel?.postMessage({ type: 'invalidate' });
+  private notifyPage(name: string): void {
+    for (const l of this.pageListeners) {
+      l(name);
+    }
+  }
+
+  private broadcast(page?: string): void {
+    this.channel?.postMessage(page === undefined ? { type: 'invalidate' } : { type: 'invalidate', page });
+  }
+
+  /**
+   * Subscribe to page changes. The listener fires with the page name after
+   * a successful local `pageSet`/`pageDelete` — including ephemeral writes,
+   * which skip IDB and the cross-tab broadcast — and when another tab
+   * reports a change to that page. Returns an unsubscribe function.
+   */
+  onPageChanged(listener: (name: string) => void): () => void {
+    this.pageListeners.add(listener);
+    return () => {
+      this.pageListeners.delete(listener);
+    };
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-  /** True if a persistent vault exists in IDB. Triggers wasm init. */
+  /**
+   * True if a persistent vault exists in IDB. Checks only the IDB `meta-v1`
+   * key — deliberately does NOT initialize the wasm module, so callers can
+   * probe for an existing vault without paying the wasm startup cost.
+   */
   async exists(): Promise<boolean> {
-    await loadVaultWasm();
     const meta = await idbGet(META_KEY);
     return meta !== null;
   }
@@ -355,14 +437,7 @@ export class AegisVault implements VaultClient {
     }
     const v = WasmVault.unlockWithCapability(token, blob, meta);
     this.inner = v;
-    const pages = await idbGetAllPages();
-    for (const [name, pageBlob] of pages) {
-      try {
-        v.pageLoad(name, pageBlob);
-      } catch (_e) {
-        // corrupted page blob — skip
-      }
-    }
+    await loadPagesAndMigrate(v);
     this.setState({ locked: false, persistent: true });
   }
 
@@ -396,15 +471,10 @@ export class AegisVault implements VaultClient {
     this.inner = v;
     // Load all pages found in IDB — not just well-known ones. This supports
     // arbitrary page names (e.g. 'keys', 'cache') added by consumers.
-    // Corrupted blobs are skipped silently so one bad page can't block unlock.
-    const pages = await idbGetAllPages();
-    for (const [name, blob] of pages) {
-      try {
-        v.pageLoad(name, blob);
-      } catch (_e) {
-        // corrupted page blob — skip
-      }
-    }
+    // Legacy v2 whole-page blobs are migrated to v3 per-entry records here;
+    // corrupted records are skipped silently so one bad record can't block
+    // unlock.
+    await loadPagesAndMigrate(v);
     this.setState({ locked: false, persistent: true });
   }
 
@@ -463,41 +533,101 @@ export class AegisVault implements VaultClient {
 
   /**
    * Look up a key in a page. Returns `null` for absent keys or unloaded
-   * pages. Async per the forward-compat contract; in-process resolution is
-   * one microtask.
+   * pages. Throws `Error('Vault is locked')` when locked — reads are
+   * fail-closed, symmetric with writes. Async per the forward-compat
+   * contract; in-process resolution is one microtask.
    */
-  async pageGetBytes(name: string, key: string): Promise<Uint8Array | null> {
-    if (!this.inner) return null;
-    return this.inner.pageGetBytes(name, key) ?? null;
-  }
-
-  async pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>> {
-    if (!this.inner) return {};
-    return (this.inner.pageEntriesBytes(name) as Record<string, Uint8Array>) ?? {};
-  }
-
-  async pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void> {
+  async pageGet(name: string, key: string): Promise<Uint8Array | null> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    this.inner.pageSetBytes(name, key, value);
-    if (this._state.persistent) {
-      const blob = this.inner.pageEncrypt(name);
-      await idbPut(PAGE_KEY_PREFIX + name, blob);
-      this.broadcast();
-    }
+    return this.inner.pageGet(name, key) ?? null;
   }
 
-  async pageDeleteBytes(name: string, key: string): Promise<void> {
+  /**
+   * All entries in a page as a null-prototype map (prototype-pollution
+   * safe). Empty for absent / unloaded pages. Throws
+   * `Error('Vault is locked')` when locked.
+   */
+  async pageEntries(name: string): Promise<Record<string, Uint8Array>> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    this.inner.pageDeleteBytes(name, key);
-    if (this._state.persistent) {
-      const blob = this.inner.pageEncrypt(name);
-      await idbPut(PAGE_KEY_PREFIX + name, blob);
-      this.broadcast();
+    const raw = (this.inner.pageEntries(name) as Record<string, Uint8Array>) ?? {};
+    // The wasm method returns a plain JS object; re-home it on a null
+    // prototype so entry keys like '__proto__' can never collide with
+    // Object.prototype members.
+    return Object.assign(Object.create(null), raw);
+  }
+
+  /**
+   * Names of all pages currently loaded in memory. Maximally blind
+   * enumeration: sourced ONLY from the unlocked in-memory state — there is
+   * no at-rest page index, and this discloses nothing beyond what an
+   * unlocked caller could already read via `pageGet`/`pageEntries`.
+   * Throws `Error('Vault is locked')` when locked.
+   */
+  async pages(): Promise<string[]> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
     }
+    return this.inner.pageNames();
+  }
+
+  /**
+   * Entry keys of a loaded page; empty array for an unknown page. Same
+   * blinding rationale as `pages()`. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  async pageKeys(name: string): Promise<string[]> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    return this.inner.pageKeys(name);
+  }
+
+  async pageSet(name: string, key: string, value: Uint8Array): Promise<void> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    this.inner.pageSet(name, key, value);
+    if (this._state.persistent) {
+      // Per-entry persistence (v3): only this entry is re-encrypted and only
+      // its own IDB record is written — the rest of the page is untouched, so
+      // a stale session can clobber at most the entries it actually wrote.
+      const id = this.inner.pageEntryRecordId(name, key);
+      const blob = this.inner.pageEncryptEntry(name, key);
+      await idbPut(entryRecordKey(name, id), blob);
+      this.broadcast(name);
+    }
+    // Ephemeral writes skip IDB and the cross-tab broadcast, but local
+    // listeners still fire — the in-memory page did change.
+    this.notifyPage(name);
+  }
+
+  /**
+   * Delete a key from a page. Resolves `true` if an entry was actually
+   * removed, `false` for a no-op delete. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  async pageDelete(name: string, key: string): Promise<boolean> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    // Fail-closed symmetry with pageSet: the core reports whether an
+    // in-memory entry was actually removed, and only then do we delete the
+    // persisted record — a session can never delete the record of an entry
+    // it never loaded. Deleting a key that was never set is a silent no-op.
+    const removed = this.inner.pageDelete(name, key);
+    if (removed) {
+      if (this._state.persistent) {
+        const id = this.inner.pageEntryRecordId(name, key);
+        await idbDelete(entryRecordKey(name, id));
+        this.broadcast(name);
+      }
+      this.notifyPage(name);
+    }
+    return removed;
   }
 
   // ── Identity ──────────────────────────────────────────────────────────────
@@ -526,9 +656,9 @@ export class AegisVault implements VaultClient {
 /**
  * Pages this vault pre-loads automatically on unlock. Consumers can store
  * data in any page name the Rust crate accepts (non-empty, ≤255 UTF-8 bytes).
- * Only the names listed here are eagerly loaded into memory at unlock time;
- * all other page names are valid but start empty until explicitly loaded via
- * `pageLoad` (or implicitly created on first `pageSet`).
+ * In practice the shim loads EVERY persisted page at unlock time (see
+ * `loadPagesAndMigrate`), so the well-known list is documentation of the
+ * conventional names, not a load allowlist.
  */
 export const WELL_KNOWN_PAGES = ['hosts', 'auth', 'llm', 'prefs'] as const;
 

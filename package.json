@@ -49,6 +49,7 @@
     "integrity": "node scripts/integrity.mjs",
     "clean": "rm -rf dist pkg",
     "smoke": "node scripts/smoke-pack.mjs",
+    "test:ts": "npm run build:ts && node --test tests/*.test.mjs",
     "prepack": "node scripts/assert-prebuilt.mjs",
     "prepublishOnly": "npm run build"
   },
