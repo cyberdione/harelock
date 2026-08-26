@@ -8,11 +8,17 @@
 #     (`publish:gitlab-registry`) authenticates to the GitLab package registry
 #     with the per-job CI_JOB_TOKEN — minted per job, short-lived, scoped to
 #     this project, and never persisted anywhere.
-#   - All jobs are tagged to the fleet's self-hosted group runner
-#     (`cyberdione-amd64-16gb-build`, `run_untagged: false` — the tags are
-#     what keep every job, verify and publish alike, OFF gitlab.com shared
-#     runners). Verify-job output is advisory; the publish job re-runs the
-#     full build → test → smoke chain itself before publishing.
+#   - All jobs are tagged to the fleet's self-hosted group runners
+#     (`run_untagged: false` — the tags are what keep every job, verify and
+#     publish alike, OFF gitlab.com shared runners). Every verify job runs as
+#     a 2-leg matrix across both fleet architectures:
+#       - cyberdione-amd64-16gb-build (x86_64)
+#       - cyberdione-arm64-16gb-build (aarch64)
+#     Verify-job output is advisory; the publish job re-runs the full
+#     build → test → smoke chain itself before publishing.
+#   - The publish job stays single-arch: pinned to the amd64 runner, consuming
+#     the amd64 `rust` leg's artifacts (the shipped payload is
+#     arch-independent wasm — one publish lane only).
 #   - The publish job's human gates are `when: manual` + protected `v*` tags.
 #     To isolate publishing onto a dedicated machine later, give that runner
 #     a distinct tag (e.g. `fleet-publisher`) and set it on the job.
@@ -25,15 +31,27 @@ stages:
   - verify
   - publish
 
-# All jobs run on the fleet's self-hosted group runner. It has
-# `run_untagged: false`, so every job must carry its tag explicitly.
-default:
+# Fleet matrix: every verify job runs one leg per runner architecture. Both
+# runners have `run_untagged: false`, so each leg must carry its runner tag
+# explicitly — the matrix variable feeds `tags` (GitLab supports variables in
+# tags). All images used here (rust:*-bookworm, node:22, debian:bookworm-slim)
+# are multi-arch; the prebuilt tool downloads below are parameterized by
+# $ARCH. The 16gb fleet runners are used; the 32gb variants are reserved for
+# heavier lanes.
+.fleet-matrix: &fleet-matrix
+  parallel:
+    matrix:
+      - RUNNER_TAG: cyberdione-amd64-16gb-build
+        ARCH: x86_64
+      - RUNNER_TAG: cyberdione-arm64-16gb-build
+        ARCH: aarch64
   tags:
-    - cyberdione-amd64-16gb-build
+    - $RUNNER_TAG
 
 # --- verify -----------------------------------------------------------------
 
 rust:
+  <<: *fleet-matrix
   stage: verify
   # Pinned to a specific stable toolchain on the bookworm base; bump
   # deliberately. The MSRV floor (1.85) is enforced separately by the msrv job.
@@ -47,10 +65,10 @@ rust:
     - cargo fmt --all -- --check
     - cargo clippy --lib --all-targets -- -D warnings
     - cargo test --lib
-    # Prebuilt wasm-pack binary (pinned). `cargo install wasm-pack` would
-    # compile the whole tool from source (~10+ min of CI time) for zero
-    # benefit.
-    - curl -fsSL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz
+    # Prebuilt wasm-pack binary (pinned, $ARCH-parameterized musl build).
+    # `cargo install wasm-pack` would compile the whole tool from source
+    # (~10+ min of CI time) for zero benefit.
+    - curl -fsSL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-${ARCH}-unknown-linux-musl.tar.gz
         | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
     - bash scripts/build-wasm.sh
   artifacts:
@@ -66,6 +84,7 @@ rust:
 # floor proves the tree compiles; the lint gate itself runs on stable in the
 # `rust` job.
 msrv:
+  <<: *fleet-matrix
   stage: verify
   image: rust:1.85-bookworm
   script:
@@ -79,28 +98,39 @@ msrv:
 # the build on any new RUSTSEC advisory, yanked crate, disallowed license, or
 # unapproved registry source.
 supply-chain:
+  <<: *fleet-matrix
   stage: verify
   image: rust:1.97-bookworm
   script:
-    # Prebuilt cargo-deny binary (pinned). `cargo install --locked cargo-deny`
-    # would compile from source (~15 min of CI time).
-    - curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+    # Prebuilt cargo-deny binary (pinned, $ARCH-parameterized musl build).
+    # `cargo install --locked cargo-deny` would compile from source
+    # (~15 min of CI time).
+    - curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-${ARCH}-unknown-linux-musl.tar.gz
         | tar -xz --strip-components=1 -C /usr/local/bin
     - cargo deny check
 
 typescript:
+  <<: *fleet-matrix
   stage: verify
   image: node:22
-  # `needs` both sequences this job after `rust` and pulls in its pkg/
-  # artifacts (build:ts and the tests typecheck/run against the wasm glue).
-  needs: [rust]
-  dependencies: [rust]
+  # `needs` both sequences this job after the SAME arch leg of `rust` (matrix
+  # expressions map this job's leg 1:1 onto the rust leg) and pulls in that
+  # leg's pkg/ artifacts — `needs` implies artifacts from the needed job, so
+  # no separate `dependencies` entry is required (build:ts and the tests
+  # typecheck/run against the wasm glue).
+  needs:
+    - job: rust
+      parallel:
+        matrix:
+          - RUNNER_TAG: ['$[[ matrix.RUNNER_TAG ]]']
+            ARCH: ['$[[ matrix.ARCH ]]']
   script:
     - npm ci --ignore-scripts
     - npm run build:ts
     - node --test tests/*.test.mjs
 
 anonymous-guard:
+  <<: *fleet-matrix
   stage: verify
   # Small image with GNU grep; the guard is a verbatim port of the GitHub
   # Actions step.
@@ -128,25 +158,33 @@ anonymous-guard:
 
 # Publish @cyberdione/harelock to the project-level GitLab npm registry.
 #
-# Runs on the fleet's self-hosted group runner (inherits the default
-# `cyberdione-amd64-16gb-build` tag) — NEVER a gitlab.com shared runner,
-# because the CI_JOB_TOKEN it publishes with must not be exposed to shared
+# Single-arch publish lane: pinned explicitly to the amd64 fleet runner
+# (`cyberdione-amd64-16gb-build`) — the shipped payload is arch-independent
+# wasm, so one publish lane only. NEVER a gitlab.com shared runner, because
+# the CI_JOB_TOKEN it publishes with must not be exposed to shared
 # infrastructure. The human gates are `when: manual` + protected `v*` tags.
 # To isolate publishing onto a dedicated machine later, add a distinct tag
 # (e.g. `fleet-publisher`) to the chosen runner and set it here.
 publish:gitlab-registry:
   stage: publish
   image: node:22
+  tags:
+    - cyberdione-amd64-16gb-build
   # Manual-only, release-tags-only — never automatic.
   rules:
     - if: '$CI_COMMIT_TAG'
       when: manual
-  # pkg/ comes from the verified `rust` job's artifacts — this image has no
-  # Rust/wasm-pack toolchain, so `npm run build:wasm` is NOT re-run here;
-  # build:ts + integrity regenerate the TS output and manifest around the
-  # verified wasm payload.
-  needs: [rust]
-  dependencies: [rust]
+  # pkg/ comes from the amd64 leg of the verified `rust` job (`needs` implies
+  # artifacts from the needed job) — this image has no Rust/wasm-pack
+  # toolchain, so `npm run build:wasm` is NOT re-run here; build:ts +
+  # integrity regenerate the TS output and manifest around the verified wasm
+  # payload.
+  needs:
+    - job: rust
+      parallel:
+        matrix:
+          - RUNNER_TAG: cyberdione-amd64-16gb-build
+            ARCH: x86_64
   script:
     - npm ci --ignore-scripts
     - npm run build:ts
