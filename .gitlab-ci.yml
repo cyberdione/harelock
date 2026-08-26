@@ -204,4 +204,9 @@ publish:gitlab-registry:
     # required for publish). No stored secret exists anywhere in CI.
     - echo "@cyberdione:registry=https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" >> .npmrc
     - echo "//gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
-    - npm publish
+    # --ignore-scripts: package.json's prepublishOnly re-runs `npm run build`,
+    # which needs wasm-pack/Rust — absent from this image BY DESIGN (the wasm
+    # payload is the verified `rust` job's artifact; this job already re-ran
+    # build:ts + integrity + test:ts + smoke above). The hook is the
+    # owner-local safety net in scripts/release.sh, not for CI.
+    - npm publish --ignore-scripts
