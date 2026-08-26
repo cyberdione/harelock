@@ -53,6 +53,8 @@ All ciphertext (root seed, every page entry) is AES-256-GCM. Since storage forma
 
 Rollback granularity is per entry: an attacker who can write IDB can revert one entry to an older valid record, but cannot use that entry's record to affect any other entry or page. Counters are bound per record as a sync vector; enforcement of counter monotonicity across sessions (high-water tracking) is a future sync-layer concern, not yet implemented.
 
+The enumeration APIs (`pages()`, `pageKeys(name)`) are maximally blind: they serve only the unlocked in-memory state, create no at-rest index or other artifact, and introduce no new at-rest disclosure. An attacker holding only IDB contents learns nothing from their existence; an unlocked in-process caller gains no capability beyond what `pageGet`/`pageEntries` already provide. Page names remain plaintext in IDB record keys, exactly as before — the storage format is unchanged.
+
 ### WebAuthn-PRF as a hardware second factor
 When enrolled, the vault requires *both* the passphrase *and* the hardware authenticator's PRF output to derive the meta key. Losing the hardware token (or the passphrase) makes the vault unrecoverable. There is no recovery code in v0.1; this is by design and disclosed in the README.
 
@@ -94,7 +96,7 @@ The vault deliberately does **not** copy another project's derivation constants 
 **This is the most important caveat.** Once the user has unlocked the vault, an attacker who achieves JavaScript execution in the same origin can:
 
 1. Call `await vault.identityOpen('hyprstream-rpc-envelope-v1').then(h => h.sign(arbitrary_bytes))` and obtain a valid signature for whatever bytes they choose. Domain separation prevents *cross*-purpose forgery, but the attacker can still forge for the same purpose.
-2. Read pages via `await vault.pageEntriesBytes('auth')` and recover refresh tokens.
+2. Read pages via `await vault.pageEntries('auth')` and recover refresh tokens.
 3. Hold references to `IdentityHandleClient` objects across `vault.lock()` calls.
 4. **Bypass the Web Component widget entirely.** Shadow DOM is encapsulation, not isolation (see next section).
 

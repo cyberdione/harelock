@@ -153,8 +153,8 @@ const signature: Uint8Array = await id.sign(canonical);
 
 // 5. Persist OAuth tokens encrypted at rest.
 const tokenBytes = new TextEncoder().encode('...');
-await vault.pageSetBytes('auth', 'refresh_token_host_a', tokenBytes);
-await vault.pageSetBytes('auth', 'client_id_host_a', tokenBytes);
+await vault.pageSet('auth', 'refresh_token_host_a', tokenBytes);
+await vault.pageSet('auth', 'client_id_host_a', tokenBytes);
 
 // 6. On reload + unlock, the same purpose returns the same key.
 await id.close();
@@ -206,7 +206,7 @@ See [`docs/examples/react-with-widget.tsx`](docs/examples/react-with-widget.tsx)
 
 **All cross-boundary vault methods are `async`**, even though the current in-process backend resolves synchronously underneath. This is a forward-compatibility contract: a future cross-origin iframe deployment ([Phase D](#phases)) will use the same interface but round-trip each call through `postMessage`. Keeping consumer code async-shaped from day one means the transport swap is invisible.
 
-In practice: `pageGetBytes`, `pageEntriesBytes`, `identityOpen`, `IdentityHandle.sign`, and `IdentityHandle.close` all return `Promise`s. The exceptions are `IdentityHandle.pubkey` (cached at open time, synchronous field access) and `lock()` (fire-and-forget local zeroize).
+In practice: `pageGet`, `pageEntries`, `pages`, `pageKeys`, `identityOpen`, `IdentityHandle.sign`, and `IdentityHandle.close` all return `Promise`s. The exceptions are `IdentityHandle.pubkey` (cached at open time, synchronous field access) and `lock()` (fire-and-forget local zeroize).
 
 ## Persistence model: two booleans, no enum
 
@@ -215,8 +215,8 @@ A vault is in one of three observable states, exposed as **two independent boole
 | `locked` | `persistent` | Meaning |
 |---|---|---|
 | `true` | _ignored_ | No in-memory vault. UI should show an unlock modal. |
-| `false` | `true` | Vault loaded from (or created into) IndexedDB. `pageSetBytes` writes survive reload. |
-| `false` | `false` | Ephemeral in-memory vault. `pageSetBytes` writes are lost on reload. |
+| `false` | `true` | Vault loaded from (or created into) IndexedDB. `pageSet` writes survive reload. |
+| `false` | `false` | Ephemeral in-memory vault. `pageSet` writes are lost on reload. |
 
 ```ts
 import { vault } from '@cyberdione/aegis-vault-web';
@@ -230,7 +230,7 @@ await vault.startEphemeral();             // → { locked: false, persistent: fa
 vault.lock();                             // → { locked: true,  persistent: false }
 ```
 
-There is no `mode` enum and no string state. Consumers that need to know whether their `pageSetBytes` calls will persist should check `vault.persistent` before writing.
+There is no `mode` enum and no string state. Consumers that need to know whether their `pageSet` calls will persist should check `vault.persistent` before writing.
 
 ## Naming: avoiding `anonymous`
 
@@ -311,15 +311,30 @@ Pages are independently encrypted namespaces within the vault. Each page has its
 Since storage format **v3**, each entry is persisted as its own AEAD-sealed IDB record — a write re-encrypts only that entry, never the whole page. Entry keys live inside the ciphertext; records are addressed by a blinded id (`HMAC-SHA256(page_subkey, entry_key)`, hex) that is unlinkable to the entry key, and the AAD binds (page name, blinded id, per-entry counter) so a record cannot be relocated to another entry or page. Legacy v2 whole-page blobs are migrated to v3 records automatically on unlock.
 
 ```ts
-await vault.pageSetBytes('auth', 'refresh_token', bytes);
-await vault.pageSetBytes('auth', 'client_id', bytes);
-await vault.pageSetBytes('hosts', 'host:host_42', bytes);
+await vault.pageSet('auth', 'refresh_token', bytes);
+await vault.pageSet('auth', 'client_id', bytes);
+await vault.pageSet('hosts', 'host:host_42', bytes);
 
-const token = await vault.pageGetBytes('auth', 'refresh_token');
-const allAuth = await vault.pageEntriesBytes('auth');
+const token = await vault.pageGet('auth', 'refresh_token');
+const allAuth = await vault.pageEntries('auth');
+const removed: boolean = await vault.pageDelete('auth', 'refresh_token');
 ```
 
 All page operations are async. See "Async API contract" above for why. Values are opaque bytes (`Uint8Array`); the `TypedPage<T>` wrapper adds typed encode/decode (capnp, JSON, …) on top.
+
+Behavior notes:
+
+- **Locked reads throw.** `pageGet`, `pageEntries`, `pages`, and `pageKeys` throw `Error('Vault is locked')` when the vault is locked — symmetric with writes, no silent `null`/`{}`.
+- **`pageDelete` returns `boolean`** — `true` when an entry was actually removed, `false` for a no-op delete.
+- **Entry maps are null-prototype objects** (`Object.create(null)`), so entry keys can never collide with `Object.prototype` members.
+- **Blind enumeration.** `pages()` returns the names of all pages currently loaded in memory; `pageKeys(name)` returns the entry keys of a loaded page (empty array for an unknown page). Both are sourced ONLY from the unlocked in-memory state — there is no at-rest page index, and they disclose nothing beyond what an unlocked caller could already read via `pageGet`/`pageEntries`.
+- **Page-change notification.** `onPageChanged(listener)` subscribes to page changes: the listener fires with the page name after a successful local `pageSet`/`pageDelete` (including ephemeral writes, which skip IDB) and when another tab reports a change to that page. Returns an unsubscribe function.
+
+```ts
+const off = vault.onPageChanged((name) => console.log('page changed:', name));
+await vault.pageSet('auth', 'refresh_token', bytes); // logs "page changed: auth"
+off();
+```
 
 ### Well-known page names
 
@@ -409,7 +424,7 @@ This repo delivers aegis-vault in phases.
 - **v0.1** — Rust crate + TS shim + React hooks, in-process backend only. Bootstrapped the project.
 - **v0.2** — Vanilla `<aegis-vault-modal>` Web Component widget. Async API contract (all cross-boundary calls `Promise`-returning). Transport-agnostic `VaultClient` interface. React modal reference implementation moved from library code into `docs/examples/` so the React subpath is purely headless hooks.
 - **v0.3** — Flattened repo layout (package at root) for git-URL installs.
-- **v0.4** (current) — Page values are `Uint8Array` (`pageGetBytes`/`pageSetBytes`/…), page storage moved to versioned binary blob formats, arbitrary page names, session capability unlock, ML-DSA-65 hybrid identity slot. Per-entry page storage (blob format v3) lands next: see CHANGELOG Unreleased.
+- **v0.4** (current) — Page values are `Uint8Array` (`pageGet`/`pageSet`/…), page storage moved to versioned binary blob formats, arbitrary page names, session capability unlock, ML-DSA-65 hybrid identity slot. Per-entry page storage (blob format v3) lands next: see CHANGELOG Unreleased.
 
 ### Future
 

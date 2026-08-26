@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — page API revision (BREAKING rename + additive features)
+- **Renamed: the vestigial `Bytes` suffix is gone.** `pageGetBytes` →
+  `pageGet`, `pageSetBytes` → `pageSet`, `pageDeleteBytes` → `pageDelete`,
+  `pageEntriesBytes` → `pageEntries` — on both the wasm-bindgen surface and
+  the TS `VaultClient` / `AegisVault` / `TypedPage`. Values remain
+  `Uint8Array`; only the names changed.
+- **`pageDelete` now resolves `boolean`** on `VaultClient` — `true` when an
+  entry was actually removed (the wasm core already reported this; the shim
+  now plumbs it through). `TypedPage.delete` returns it too.
+- **Locked reads throw.** `pageGet`, `pageEntries`, `pages`, and `pageKeys`
+  throw `Error('Vault is locked')` when locked, symmetric with writes —
+  previously reads silently returned `null` / `{}`.
+- **Prototype-safe entry maps.** `pageEntries` (and `TypedPage.entries()`)
+  return null-prototype objects, so entry keys can never collide with
+  `Object.prototype` members. Declared types are unchanged
+  (`Record<string, Uint8Array>` / `Record<string, T>`).
+
+### Added — blind page enumeration + change notification
+- `pages(): Promise<string[]>` — names of all pages currently loaded in
+  memory. `pageKeys(name): Promise<string[]>` — entry keys of a loaded page
+  (empty array for an unknown page). Both are **maximally blind**: sourced
+  only from the unlocked in-memory state, no at-rest index is created, and
+  they disclose nothing beyond what an unlocked caller could already read
+  via `pageGet`/`pageEntries`. New wasm exports: `pageNames()`, `pageKeys(name)`.
+- `onPageChanged(listener): () => void` — fires with the page name after a
+  successful local `pageSet`/`pageDelete` (ephemeral writes included; they
+  still skip IDB and the broadcast) and when another tab reports a change
+  to that page. The BroadcastChannel `invalidate` message now carries the
+  page name (`{type:'invalidate', page}`); the generic state `notify()`
+  behavior is unchanged for backward compat.
+
+### Changed — `exists()` no longer initializes wasm
+- `exists()` only needs the IDB `meta-v1` key check, so it no longer awaits
+  wasm init — probing for an existing vault skips the wasm startup cost.
+
 ### Changed — per-entry page storage (blob format v3, breaking at rest, auto-migrated)
 - **Each page entry is now its own AEAD-sealed IDB record.** Previously every
   write re-serialized and re-encrypted the whole page (blob format v2), so a
@@ -38,15 +73,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pageEntryRecordId(name, key)`. `pageEncryptEntry` fails closed if the
   entry is not in memory — persisting an entry the vault never loaded is a
   caller bug.
-- `pageDeleteBytes` now returns whether an in-memory entry was actually
-  removed; the shim persists the IDB record deletion **only** in that case,
-  so a session cannot delete the record of an entry it never loaded
-  (fail-closed, symmetric with `pageEncryptEntry`). Deleting a key that was
-  never set remains a silent no-op, so idempotent consumer deletes keep
-  working.
+- `pageDelete` (then `pageDeleteBytes`) now returns whether an in-memory
+  entry was actually removed; the shim persists the IDB record deletion
+  **only** in that case, so a session cannot delete the record of an entry
+  it never loaded (fail-closed, symmetric with `pageEncryptEntry`). Deleting
+  a key that was never set remains a silent no-op, so idempotent consumer
+  deletes keep working.
 - **Removed `pageEncrypt`** (v2 whole-page writer) from the JS-facing
-  surface. `pageLoad` remains as the v2 migration reader. `pageGetBytes` /
-  `pageSetBytes` / `pageEntriesBytes` are unchanged.
+  surface. `pageLoad` remains as the v2 migration reader. `pageGet` /
+  `pageSet` / `pageEntries` (renamed from their `*Bytes` forms — see above)
+  are otherwise unchanged.
 - Entry keys are now validated: non-empty, ≤255 UTF-8 bytes.
 
 ### Added — TS test harness

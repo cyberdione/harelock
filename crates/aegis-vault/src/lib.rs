@@ -234,8 +234,8 @@ impl Vault {
     }
 
     /// Look up a key in a page. Returns `null` for absent keys or unloaded pages.
-    #[wasm_bindgen(js_name = pageGetBytes)]
-    pub fn page_get_bytes(&self, name: &str, key: &str) -> Option<Vec<u8>> {
+    #[wasm_bindgen(js_name = pageGet)]
+    pub fn page_get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
         self.pages
             .get(name)
             .and_then(|p| p.get(key).map(<[u8]>::to_vec))
@@ -244,8 +244,8 @@ impl Vault {
     /// Set a key in a page. Auto-creates the in-memory page if it doesn't
     /// exist yet. The change is not persisted until the caller invokes
     /// `pageEncryptEntry(name, key)` and stores the resulting record.
-    #[wasm_bindgen(js_name = pageSetBytes)]
-    pub fn page_set_bytes(&mut self, name: &str, key: &str, value: &[u8]) {
+    #[wasm_bindgen(js_name = pageSet)]
+    pub fn page_set(&mut self, name: &str, key: &str, value: &[u8]) {
         self.pages
             .entry(name.to_owned())
             .or_default()
@@ -258,8 +258,8 @@ impl Vault {
     /// entry it never loaded (symmetric with `pageEncryptEntry` failing
     /// closed). Deleting a key that was never set is a silent no-op, so
     /// idempotent consumer deletes keep working.
-    #[wasm_bindgen(js_name = pageDeleteBytes)]
-    pub fn page_delete_bytes(&mut self, name: &str, key: &str) -> bool {
+    #[wasm_bindgen(js_name = pageDelete)]
+    pub fn page_delete(&mut self, name: &str, key: &str) -> bool {
         match self.pages.get_mut(name) {
             Some(p) => p.delete(key),
             None => false,
@@ -268,18 +268,42 @@ impl Vault {
 
     /// Return all entries in a page as a JS object `{ key: Uint8Array, ... }`.
     /// Empty object for absent / unloaded pages.
-    #[wasm_bindgen(js_name = pageEntriesBytes)]
-    pub fn page_entries_bytes(&self, name: &str) -> Result<JsValue, JsError> {
+    #[wasm_bindgen(js_name = pageEntries)]
+    pub fn page_entries(&self, name: &str) -> Result<JsValue, JsError> {
         use js_sys::{Object, Uint8Array};
         let obj = Object::new();
         if let Some(page) = self.pages.get(name) {
             for (k, e) in &page.entries {
                 let arr = Uint8Array::from(e.value.as_slice());
                 js_sys::Reflect::set(&obj, &k.into(), &arr.into())
-                    .map_err(|_| VaultError::Internal("pageEntriesBytes reflect set failed"))?;
+                    .map_err(|_| VaultError::Internal("pageEntries reflect set failed"))?;
             }
         }
         Ok(obj.into())
+    }
+
+    /// Names of all pages currently loaded in memory.
+    ///
+    /// Maximally blind enumeration: sourced ONLY from the unlocked in-memory
+    /// state. There is no at-rest page index (the shim discovers pages by
+    /// scanning IDB record keys itself), and this discloses nothing beyond
+    /// what an unlocked caller could already read via `pageGet`/`pageEntries`.
+    #[wasm_bindgen(js_name = pageNames)]
+    pub fn page_names(&self) -> Vec<String> {
+        self.pages.keys().cloned().collect()
+    }
+
+    /// Entry keys of a loaded page. Empty for an unknown / unloaded page.
+    ///
+    /// Same blinding rationale as `pageNames`: in-memory only, no at-rest
+    /// index, and no capability beyond what an unlocked caller already has
+    /// via `pageEntries`.
+    #[wasm_bindgen(js_name = pageKeys)]
+    pub fn page_keys(&self, name: &str) -> Vec<String> {
+        match self.pages.get(name) {
+            Some(p) => p.entries.keys().cloned().collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Encrypt one entry as a self-contained v3 record for IDB write. Bumps
@@ -645,18 +669,18 @@ mod tests {
     #[test]
     fn pages_roundtrip_within_session() {
         let mut v = Vault::create_new("pw", None).unwrap();
-        v.page_set_bytes("auth", "refresh_token", b"abc123");
-        v.page_set_bytes("auth", "client_id", b"client-xyz");
+        v.page_set("auth", "refresh_token", b"abc123");
+        v.page_set("auth", "client_id", b"client-xyz");
         let blob = v.page_encrypt("auth").unwrap();
 
         let mut v2 = Vault::unlock(&v.meta_blob(), "pw", None).unwrap();
         v2.page_load("auth", &blob).unwrap();
         assert_eq!(
-            v2.page_get_bytes("auth", "refresh_token"),
+            v2.page_get("auth", "refresh_token"),
             Some(b"abc123".to_vec())
         );
         assert_eq!(
-            v2.page_get_bytes("auth", "client_id"),
+            v2.page_get("auth", "client_id"),
             Some(b"client-xyz".to_vec())
         );
     }
@@ -664,7 +688,7 @@ mod tests {
     #[test]
     fn entry_v3_roundtrip_across_sessions() {
         let mut v1 = Vault::create_new("pw", None).unwrap();
-        v1.page_set_bytes("auth", "refresh_token", b"abc123");
+        v1.page_set("auth", "refresh_token", b"abc123");
         let id = v1.page_entry_record_id("auth", "refresh_token").unwrap();
         assert_eq!(id.len(), 64); // 32 bytes hex-encoded
         let blob = v1.page_encrypt_entry("auth", "refresh_token").unwrap();
@@ -672,7 +696,7 @@ mod tests {
         let mut v2 = Vault::unlock(&v1.meta_blob(), "pw", None).unwrap();
         v2.page_load_entry("auth", &blob).unwrap();
         assert_eq!(
-            v2.page_get_bytes("auth", "refresh_token"),
+            v2.page_get("auth", "refresh_token"),
             Some(b"abc123".to_vec())
         );
         // Record ids are deterministic for the same (page, key, root seed).
@@ -688,15 +712,15 @@ mod tests {
         // persisting a record it never loaded.
         let mut v = Vault::create_new("pw", None).unwrap();
         assert!(v.page_encrypt_entry_impl("auth", "missing").is_err());
-        v.page_set_bytes("auth", "k", b"v");
+        v.page_set("auth", "k", b"v");
         assert!(v.page_encrypt_entry_impl("other-page", "k").is_err());
     }
 
     #[test]
     fn v2_to_v3_migration_roundtrip() {
         let mut v1 = Vault::create_new("pw", None).unwrap();
-        v1.page_set_bytes("auth", "refresh_token", b"abc123");
-        v1.page_set_bytes("auth", "client_id", b"client-xyz");
+        v1.page_set("auth", "refresh_token", b"abc123");
+        v1.page_set("auth", "client_id", b"client-xyz");
         let v2_blob = v1.page_encrypt("auth").unwrap();
 
         // New session loads the legacy v2 blob (as the shim does on unlock).
@@ -719,11 +743,11 @@ mod tests {
             v3.page_load_entry("auth", blob).unwrap();
         }
         assert_eq!(
-            v3.page_get_bytes("auth", "refresh_token"),
+            v3.page_get("auth", "refresh_token"),
             Some(b"abc123".to_vec())
         );
         assert_eq!(
-            v3.page_get_bytes("auth", "client_id"),
+            v3.page_get("auth", "client_id"),
             Some(b"client-xyz".to_vec())
         );
         // Counters continue from the v2 page-counter baseline (1), bumped by
@@ -736,20 +760,52 @@ mod tests {
     fn delete_reports_actual_removal() {
         let mut v = Vault::create_new("pw", None).unwrap();
         // Missing page and missing key both report no removal.
-        assert!(!v.page_delete_bytes("auth", "k"));
-        v.page_set_bytes("auth", "k", b"v");
-        assert!(!v.page_delete_bytes("auth", "missing"));
-        assert!(v.page_delete_bytes("auth", "k"));
-        assert!(!v.page_delete_bytes("auth", "k")); // already gone
+        assert!(!v.page_delete("auth", "k"));
+        v.page_set("auth", "k", b"v");
+        assert!(!v.page_delete("auth", "missing"));
+        assert!(v.page_delete("auth", "k"));
+        assert!(!v.page_delete("auth", "k")); // already gone
     }
 
     #[test]
     fn v3_records_do_not_cross_pages() {
         let mut v = Vault::create_new("pw", None).unwrap();
-        v.page_set_bytes("auth", "k", b"v");
+        v.page_set("auth", "k", b"v");
         let blob = v.page_encrypt_entry_impl("auth", "k").unwrap();
         // Loading an auth record as another page fails closed (AAD + name).
         assert!(v.page_load_entry_impl("hosts", &blob).is_err());
+    }
+
+    #[test]
+    fn enumeration_reflects_in_memory_state_only() {
+        let mut v = Vault::create_new("pw", None).unwrap();
+        // Fresh vault: nothing loaded.
+        assert!(v.page_names().is_empty());
+        assert!(v.page_keys("auth").is_empty());
+
+        v.page_set("auth", "refresh_token", b"abc123");
+        v.page_set("auth", "client_id", b"client-xyz");
+        v.page_set("hosts", "host:host_42", b"v");
+
+        // BTreeMap-backed, so names/keys come out sorted.
+        assert_eq!(
+            v.page_names(),
+            vec!["auth".to_string(), "hosts".to_string()]
+        );
+        assert_eq!(
+            v.page_keys("auth"),
+            vec!["client_id".to_string(), "refresh_token".to_string()]
+        );
+        // Unknown page enumerates as empty.
+        assert!(v.page_keys("nope").is_empty());
+
+        // Deletion shrinks the enumeration; an empty page still exists.
+        assert!(v.page_delete("hosts", "host:host_42"));
+        assert_eq!(
+            v.page_names(),
+            vec!["auth".to_string(), "hosts".to_string()]
+        );
+        assert!(v.page_keys("hosts").is_empty());
     }
 
     #[test]

@@ -168,7 +168,7 @@ async function loadPagesAndMigrate(v: WasmVault): Promise<void> {
   }
 
   for (const name of v2Pages) {
-    const entries = v.pageEntriesBytes(name) as Record<string, Uint8Array>;
+    const entries = v.pageEntries(name) as Record<string, Uint8Array>;
     for (const key of Object.keys(entries)) {
       const id = v.pageEntryRecordId(name, key);
       const blob = v.pageEncryptEntry(name, key);
@@ -206,8 +206,9 @@ let _wasmReady: Promise<void> | null = null;
 
 /**
  * Initialize the wasm module. Idempotent — safe to call multiple times.
- * Consumers normally don't call this directly; `AegisVault.exists()` /
- * `unlock` / `create` / `startEphemeral` will trigger init on first use.
+ * Consumers normally don't call this directly; `unlock` / `create` /
+ * `startEphemeral` will trigger init on first use. (`exists()` only checks
+ * IDB and intentionally does not init wasm.)
  *
  * @param wasmUrl Optional explicit URL for the `.wasm` binary. Pass this
  *   when the module is loaded as a bundled IIFE (where `import.meta.url`
@@ -314,6 +315,7 @@ export class AegisVault implements VaultClient {
   private inner: WasmVault | null = null;
   private _state: VaultState = { locked: true, persistent: false };
   private listeners = new Set<VaultStateListener>();
+  private pageListeners = new Set<(name: string) => void>();
   private channel: BroadcastChannel | null = null;
 
   constructor() {
@@ -321,10 +323,13 @@ export class AegisVault implements VaultClient {
       this.channel = new BroadcastChannel(TAB_SYNC_CHANNEL);
       this.channel.addEventListener('message', (ev) => {
         // Cross-tab notification: another tab unlocked, locked, or wrote.
-        // For v0.2, we emit a generic state change so consumers can refetch
-        // their pages. v0.3 will carry page-level deltas.
+        // The generic state notify() is kept for backward compat; when the
+        // message carries a page name, page listeners fire too.
         if (ev.data?.type === 'invalidate') {
           this.notify();
+          if (typeof ev.data.page === 'string') {
+            this.notifyPage(ev.data.page);
+          }
         }
       });
     }
@@ -365,15 +370,37 @@ export class AegisVault implements VaultClient {
     }
   }
 
-  private broadcast(): void {
-    this.channel?.postMessage({ type: 'invalidate' });
+  private notifyPage(name: string): void {
+    for (const l of this.pageListeners) {
+      l(name);
+    }
+  }
+
+  private broadcast(page?: string): void {
+    this.channel?.postMessage(page === undefined ? { type: 'invalidate' } : { type: 'invalidate', page });
+  }
+
+  /**
+   * Subscribe to page changes. The listener fires with the page name after
+   * a successful local `pageSet`/`pageDelete` — including ephemeral writes,
+   * which skip IDB and the cross-tab broadcast — and when another tab
+   * reports a change to that page. Returns an unsubscribe function.
+   */
+  onPageChanged(listener: (name: string) => void): () => void {
+    this.pageListeners.add(listener);
+    return () => {
+      this.pageListeners.delete(listener);
+    };
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-  /** True if a persistent vault exists in IDB. Triggers wasm init. */
+  /**
+   * True if a persistent vault exists in IDB. Checks only the IDB `meta-v1`
+   * key — deliberately does NOT initialize the wasm module, so callers can
+   * probe for an existing vault without paying the wasm startup cost.
+   */
   async exists(): Promise<boolean> {
-    await loadVaultWasm();
     const meta = await idbGet(META_KEY);
     return meta !== null;
   }
@@ -454,7 +481,7 @@ export class AegisVault implements VaultClient {
   /**
    * Start an ephemeral session — fresh in-memory root seed, no IDB writes.
    * The Rust crate generates the seed; the TS shim records `persistent: false`
-   * so subsequent `pageSetBytes` writes don't touch IDB.
+   * so subsequent `pageSet` writes don't touch IDB.
    *
    * **Deliberately not named `startAnonymous` to avoid the hyprstream
    * `Subject: anonymous` collision.** See README §"Naming: avoiding `anonymous`".
@@ -506,24 +533,64 @@ export class AegisVault implements VaultClient {
 
   /**
    * Look up a key in a page. Returns `null` for absent keys or unloaded
-   * pages. Async per the forward-compat contract; in-process resolution is
-   * one microtask.
+   * pages. Throws `Error('Vault is locked')` when locked — reads are
+   * fail-closed, symmetric with writes. Async per the forward-compat
+   * contract; in-process resolution is one microtask.
    */
-  async pageGetBytes(name: string, key: string): Promise<Uint8Array | null> {
-    if (!this.inner) return null;
-    return this.inner.pageGetBytes(name, key) ?? null;
-  }
-
-  async pageEntriesBytes(name: string): Promise<Record<string, Uint8Array>> {
-    if (!this.inner) return {};
-    return (this.inner.pageEntriesBytes(name) as Record<string, Uint8Array>) ?? {};
-  }
-
-  async pageSetBytes(name: string, key: string, value: Uint8Array): Promise<void> {
+  async pageGet(name: string, key: string): Promise<Uint8Array | null> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    this.inner.pageSetBytes(name, key, value);
+    return this.inner.pageGet(name, key) ?? null;
+  }
+
+  /**
+   * All entries in a page as a null-prototype map (prototype-pollution
+   * safe). Empty for absent / unloaded pages. Throws
+   * `Error('Vault is locked')` when locked.
+   */
+  async pageEntries(name: string): Promise<Record<string, Uint8Array>> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    const raw = (this.inner.pageEntries(name) as Record<string, Uint8Array>) ?? {};
+    // The wasm method returns a plain JS object; re-home it on a null
+    // prototype so entry keys like '__proto__' can never collide with
+    // Object.prototype members.
+    return Object.assign(Object.create(null), raw);
+  }
+
+  /**
+   * Names of all pages currently loaded in memory. Maximally blind
+   * enumeration: sourced ONLY from the unlocked in-memory state — there is
+   * no at-rest page index, and this discloses nothing beyond what an
+   * unlocked caller could already read via `pageGet`/`pageEntries`.
+   * Throws `Error('Vault is locked')` when locked.
+   */
+  async pages(): Promise<string[]> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    return this.inner.pageNames();
+  }
+
+  /**
+   * Entry keys of a loaded page; empty array for an unknown page. Same
+   * blinding rationale as `pages()`. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  async pageKeys(name: string): Promise<string[]> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    return this.inner.pageKeys(name);
+  }
+
+  async pageSet(name: string, key: string, value: Uint8Array): Promise<void> {
+    if (!this.inner) {
+      throw new Error('Vault is locked');
+    }
+    this.inner.pageSet(name, key, value);
     if (this._state.persistent) {
       // Per-entry persistence (v3): only this entry is re-encrypted and only
       // its own IDB record is written — the rest of the page is untouched, so
@@ -531,24 +598,36 @@ export class AegisVault implements VaultClient {
       const id = this.inner.pageEntryRecordId(name, key);
       const blob = this.inner.pageEncryptEntry(name, key);
       await idbPut(entryRecordKey(name, id), blob);
-      this.broadcast();
+      this.broadcast(name);
     }
+    // Ephemeral writes skip IDB and the cross-tab broadcast, but local
+    // listeners still fire — the in-memory page did change.
+    this.notifyPage(name);
   }
 
-  async pageDeleteBytes(name: string, key: string): Promise<void> {
+  /**
+   * Delete a key from a page. Resolves `true` if an entry was actually
+   * removed, `false` for a no-op delete. Throws `Error('Vault is locked')`
+   * when locked.
+   */
+  async pageDelete(name: string, key: string): Promise<boolean> {
     if (!this.inner) {
       throw new Error('Vault is locked');
     }
-    // Fail-closed symmetry with pageSetBytes: the core reports whether an
+    // Fail-closed symmetry with pageSet: the core reports whether an
     // in-memory entry was actually removed, and only then do we delete the
     // persisted record — a session can never delete the record of an entry
     // it never loaded. Deleting a key that was never set is a silent no-op.
-    const removed = this.inner.pageDeleteBytes(name, key);
-    if (removed && this._state.persistent) {
-      const id = this.inner.pageEntryRecordId(name, key);
-      await idbDelete(entryRecordKey(name, id));
-      this.broadcast();
+    const removed = this.inner.pageDelete(name, key);
+    if (removed) {
+      if (this._state.persistent) {
+        const id = this.inner.pageEntryRecordId(name, key);
+        await idbDelete(entryRecordKey(name, id));
+        this.broadcast(name);
+      }
+      this.notifyPage(name);
     }
+    return removed;
   }
 
   // ── Identity ──────────────────────────────────────────────────────────────
