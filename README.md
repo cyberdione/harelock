@@ -65,12 +65,23 @@ prerelease for integration only.
 
 ### Pre-release / integration consumption
 
-There is **no registry staging lane** — prereleases are not published to
-either registry. Pre-release consumption is via:
+Staging prereleases use deterministic, commit-attributable versions
+`<version>-staging.g<12-hex sha>` under the **`staging` dist-tag** — never
+`latest`. Each prerelease maps to one exact source commit. Do not use in
+production.
 
-- **Packed tarballs.** Run `npm pack` from a reviewed, CI-green checkout (or
-  use a tarball a maintainer packed with `scripts/release.sh --tag staging`),
-  then install the tarball directly. Do not use in production.
+- **GitLab registry (CI):** a maintainer manually runs the
+  `publish:gitlab-registry-staging` job on a `main` pipeline (never
+  automatic, never from unmerged branches). Consume with the `.npmrc` scope
+  line from §Install plus:
+  ```bash
+  npm install @cyberdione/harelock@staging                 # latest staging prerelease
+  npm install @cyberdione/harelock@0.5.0-staging.g<sha>    # exact commit
+  ```
+- **npm (owner-local):** `scripts/release.sh --tag staging` publishes the
+  same scheme to npm when the package is published there.
+- **Packed tarballs.** `npm pack` from a reviewed, CI-green checkout, then
+  install the tarball directly:
   ```bash
   npm install /path/to/cyberdione-harelock-<version>.tgz
   ```

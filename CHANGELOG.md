@@ -38,29 +38,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in order — `npm ci --ignore-scripts` → build → `test:ts` → smoke →
   `npm pack` (+ sha256 of the tarball) → `npm publish --dry-run` — and only
   then prompts for interactive confirmation before the real
-  `npm publish --tag <dist-tag>` (npm handles OTP/2FA interactively against
-  the maintainer's existing `npm login` session). `--tag staging` supports an
-  owner-run staging prerelease (`<version>-staging.g<12-hex-sha>`) without any
-  registry staging lane.
+  `npm publish --ignore-scripts --tag <dist-tag>` (npm handles OTP/2FA
+  interactively against the maintainer's existing `npm login` session).
+  `--tag staging` supports an owner-run staging prerelease
+  (`<version>-staging.g<12-hex-sha>`).
 - **OIDC trusted publishing was evaluated and deliberately rejected.** No
-  CI-held publish authority, no OIDC token exchange, no `--provenance`, and no
-  npm tokens anywhere — publishing never leaves the maintainer's machine and
-  CI is verify-only (release tags `v*` now trigger the same verify-only CI
-  run). The previously drafted OIDC staging lane (`publish.yml`) and
-  tag-driven production lane (`release.yml`) were removed before ever running;
-  registry staging prereleases no longer exist — pre-release consumption is
-  via `npm pack` tarballs or git refs. See README "Release policy" and
-  THREATMODEL "Supply chain and distribution".
-- `.gitlab-ci.yml`: **GitLab CI — verify + GitLab-registry publish lane.** The
-  five verify jobs are ported from `.github/workflows/ci.yml` (rust
-  fmt/clippy/test/wasm, MSRV 1.85, cargo-deny supply-chain, typescript,
-  anonymous-guard), and `publish:gitlab-registry` publishes
-  `@cyberdione/harelock` to the project-level GitLab npm registry using only
-  the per-job `CI_JOB_TOKEN` (no stored CI credential exists). The publish job
-  is manual-only, tag-only, fail-closed on tag ↔ `package.json` version
-  mismatch, and pinned by runner tag (`fleet-publisher`) to an
-  operator-registered trusted self-hosted runner — until one is registered it
-  can never start (it must never land on a shared runner). GitLab CI is
+  OIDC token exchange, no `--provenance`, and no npm tokens anywhere. The npm
+  lane never leaves the maintainer's machine; the GitLab-registry lane
+  (below) authenticates with only the per-job `CI_JOB_TOKEN` — no stored CI
+  credential exists anywhere. The previously drafted OIDC staging lane
+  (`publish.yml`) and tag-driven production lane (`release.yml`) were removed
+  before ever running. See README "Release policy" and THREATMODEL "Supply
+  chain and distribution".
+- `.gitlab-ci.yml`: **GitLab CI — verify (dual-arch) + registry publish
+  lanes.** The five verify jobs are ported from `.github/workflows/ci.yml`
+  (rust fmt/clippy/test/wasm, MSRV 1.85, cargo-deny supply-chain, typescript,
+  anonymous-guard) and run as a `parallel:matrix` across the fleet's
+  self-hosted amd64 AND arm64 runners. Two publish lanes, both manual-only
+  and amd64-pinned (the payload is arch-independent wasm):
+  - `publish:gitlab-registry` — production, tag-only, fail-closed on
+    tag ↔ `package.json` version mismatch.
+  - `publish:gitlab-registry-staging` — prereleases from `main` pipelines:
+    deterministic `<version>-staging.g<12-hex sha>` versions under the
+    `staging` dist-tag (never `latest`), so each prerelease maps to one exact
+    reviewed commit.
+  Both publish to the project-level GitLab npm registry. GitLab CI is
   canonical going forward; `.github/workflows/ci.yml` remains for the
   transition period.
 

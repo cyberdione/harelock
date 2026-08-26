@@ -210,3 +210,44 @@ publish:gitlab-registry:
     # build:ts + integrity + test:ts + smoke above). The hook is the
     # owner-local safety net in scripts/release.sh, not for CI.
     - npm publish --ignore-scripts
+
+# Prerelease lane: deterministic, commit-attributable staging versions
+# `<package.json version>-staging.g<12-hex sha>` under the `staging` dist-tag
+# (same scheme as `scripts/release.sh --tag staging` on the npm lane).
+# Manual-only on `main` pipelines — a maintainer clicks to publish a
+# prerelease of that exact reviewed commit; never automatic, so merges do not
+# spam the registry. Republishing the same commit fails (version exists),
+# which is correct: same commit ⇒ same version ⇒ already published.
+publish:gitlab-registry-staging:
+  stage: publish
+  image: node:22
+  tags:
+    - cyberdione-amd64-16gb-build
+  # Manual-only, main-branch-only — prereleases publish reviewed main, never
+  # an unmerged MR branch.
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+  # Same artifact provenance as the release lane: pkg/ from the amd64 `rust`
+  # leg; this image has no Rust toolchain by design.
+  needs:
+    - job: rust
+      parallel:
+        matrix:
+          - RUNNER_TAG: cyberdione-amd64-16gb-build
+            ARCH: x86_64
+  script:
+    - npm ci --ignore-scripts
+    # Set the deterministic prerelease version FIRST so the whole chain —
+    # including smoke and the integrity manifest — validates exactly what will
+    # be published (mirrors scripts/release.sh's staging flow).
+    - STAGING_VERSION="$(node -p "require('./package.json').version")-staging.g$(printf '%s' "$CI_COMMIT_SHA" | cut -c1-12)"
+    - npm version "$STAGING_VERSION" --no-git-tag-version --allow-same-version
+    - npm run build:ts
+    - npm run integrity
+    - npm run test:ts
+    - npm run smoke
+    # Same no-stored-credential posture as the release lane (see above).
+    - echo "@cyberdione:registry=https://gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" >> .npmrc
+    - echo "//gitlab.com/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
+    - npm publish --ignore-scripts --tag staging
