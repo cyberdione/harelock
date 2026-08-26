@@ -27,7 +27,7 @@ Aegis-vault fixes both:
 ## Install
 
 ```bash
-npm install @cyberdione/harelock
+npm install harelock
 ```
 
 The npm package ships **prebuilt** — compiled JavaScript (`dist/`) and the
@@ -42,7 +42,7 @@ staging prerelease for integration only.
 
 ```jsonc
 // package.json — when a production release exists, pin exact, never a range:
-// "@cyberdione/harelock": "0.4.0"
+// "harelock": "0.4.0"
 // (no exact production version is published yet)
 ```
 
@@ -50,7 +50,7 @@ staging prerelease for integration only.
 # Pre-release / integration consumption. A maintainer manually dispatches the
 # publish workflow against a reviewed commit, so each staging version maps to
 # one exact source commit. Do not use in production.
-npm install @cyberdione/harelock@staging
+npm install harelock@staging
 ```
 
 | Dist-tag | Status | Source | Provenance | Use |
@@ -85,7 +85,7 @@ carry provenance:
    run via Sigstore. Verify with:
    ```bash
    npm audit signatures
-   npm view @cyberdione/harelock@<version> --json   # dist.provenance field
+   npm view harelock@<version> --json   # dist.provenance field
    ```
 2. **`dist/integrity.json`** — a SHA-256 manifest of every shipped file **except
    the manifest itself** (including `package.json` and `LICENSE`). `scripts/` is
@@ -96,9 +96,9 @@ carry provenance:
    # from a checkout of the source at the version you installed:
    git clone https://github.com/cyberdione/harelock && cd harelock
    git checkout <commit-for-the-installed-staging-version>
-   node scripts/verify-integrity.mjs /path/to/consumer/node_modules/@cyberdione/harelock
+   node scripts/verify-integrity.mjs /path/to/consumer/node_modules/harelock
    # — or, against a freshly unpacked tarball:
-   npm pack @cyberdione/harelock@<version>   # or use a local tgz
+   npm pack harelock@<version>   # or use a local tgz
    tar -xzf <tarball> -C /tmp/pkg && node scripts/verify-integrity.mjs /tmp/pkg/package
    ```
 
@@ -109,8 +109,8 @@ Drop the element into your HTML and listen for its events. Works in plain HTML, 
 ```html
 <script type="module">
   // Side-effect import: registers <aegis-vault-modal>
-  import '@cyberdione/harelock/widget';
-  import { vault } from '@cyberdione/harelock';
+  import 'harelock/widget';
+  import { vault } from 'harelock';
 
   const modal = document.querySelector('aegis-vault-modal');
   modal.addEventListener('aegis-vault-unlocked', async (ev) => {
@@ -132,7 +132,7 @@ See [`docs/examples/vanilla.html`](docs/examples/vanilla.html) for a complete ru
 For full control over the modal UX, skip the widget and talk to the core API directly:
 
 ```ts
-import { vault } from '@cyberdione/harelock';
+import { vault } from 'harelock';
 
 // 1. Check if a vault exists; if not, create one.
 if (!(await vault.exists())) {
@@ -167,8 +167,8 @@ See [`docs/examples/vanilla-headless.html`](docs/examples/vanilla-headless.html)
 React consumers can either use the widget directly inside JSX (React treats lowercase tags as custom elements):
 
 ```tsx
-import '@cyberdione/harelock/widget';
-import { vault } from '@cyberdione/harelock';
+import 'harelock/widget';
+import { vault } from 'harelock';
 
 function App() {
   return (
@@ -183,7 +183,7 @@ function App() {
 Or build a custom modal with the headless `useVault()` hook:
 
 ```tsx
-import { VaultProvider, useVault } from '@cyberdione/harelock/react';
+import { VaultProvider, useVault } from 'harelock/react';
 
 function App() {
   return (
@@ -219,7 +219,7 @@ A vault is in one of three observable states, exposed as **two independent boole
 | `false` | `false` | Ephemeral in-memory vault. `pageSet` writes are lost on reload. |
 
 ```ts
-import { vault } from '@cyberdione/harelock';
+import { vault } from 'harelock';
 
 vault.subscribe(({ locked, persistent }) => {
   console.log({ locked, persistent });
@@ -367,7 +367,7 @@ Any non-empty UTF-8 page name up to 255 bytes is valid. The conventional names a
                     │
                     ▼
 ┌─────────────────────────────────────────────┐
-│  @cyberdione/harelock (vanilla core) │
+│  harelock (vanilla core)                    │
 │  - AegisVault (locked / persistent)         │
 │  - IndexedDB I/O                            │
 │  - BroadcastChannel tab sync                │

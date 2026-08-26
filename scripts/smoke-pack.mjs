@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Consumer-install smoke test for @cyberdione/harelock.
+// Consumer-install smoke test for harelock.
 //
 // Proves the published tarball is a self-contained *prebuilt* browser package:
 // a consumer `npm install`s it with NO Rust toolchain, NO wasm-pack, NO
@@ -38,7 +38,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PKG_ROOT = dirname(fileURLToPath(import.meta.url)) + '/..';
-const PKG_NAME = '@cyberdione/harelock';
+const PKG_NAME = 'harelock';
 let failures = 0;
 const ok = (m) => console.log('  ✓ ' + m);
 const bad = (m) => {
@@ -152,7 +152,7 @@ try {
     ['--input-type=module', '-e', `import '${PKG_NAME}/types'; console.log('import ok');`],
     { cwd: consumerDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
   );
-  ok("imported '@cyberdione/harelock/types' under node");
+  ok("imported 'harelock/types' under node");
 } catch (e) {
   bad("node import of ./types failed: " + (e.stderr || e.message));
 }

@@ -13,10 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed — package renamed (BREAKING for consumers)
 - **The npm package is renamed `@cyberdione/aegis-vault-web` →
-  `@cyberdione/harelock`**; the repository moved to
+  `harelock`** (unscoped); the repository moved to
   `github.com/cyberdione/harelock`. Update your dependency and every import
-  specifier (`@cyberdione/harelock`, `/widget`, `/react`, `/types`,
-  `/webauthn`). Subpath exports and the API surface are otherwise unchanged.
+  specifier (`harelock`, `harelock/widget`, `harelock/react`,
+  `harelock/types`, `harelock/webauthn`). Subpath exports and the API surface
+  are otherwise unchanged.
 - **Deliberate non-renames — on-disk storage identity is unchanged.** The
   Rust crate stays `aegis-vault` (and everything derived from it:
   `crates/aegis-vault/`, `pkg/aegis_vault*.js/wasm`), and the runtime storage
@@ -31,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   protected `vX.Y.Z` tag builds with the same pinned toolchain, runs the TS
   tests + smoke test, fails closed unless the tag-derived version matches
   `package.json` exactly, then publishes
-  `npm publish --access public --provenance --tag latest` via OIDC Trusted
+  `npm publish --provenance --tag latest` via OIDC Trusted
   Publishing (no npm token) and creates the GitHub Release with the tarball +
   `dist/integrity.json` attached. Staging stays on the manually-dispatched
   `publish.yml`, which now also runs `npm run test:ts` before the smoke test.
@@ -145,7 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dispatcher must supply the exact SHA-derived version and the job aborts on
   mismatch (explicit approval gate). Authenticates via **npm Trusted Publishing
   over OIDC** — no npm token or `NPM_TOKEN`/`NODE_AUTH_TOKEN` secret of any
-  kind; `npm publish --access public --provenance --tag staging`. Production
+  kind; `npm publish --provenance --tag staging`. Production
   (`latest`) is intentionally NOT implemented; the existing `v0.4.0` tag is not
   moved/reused — a future production release needs a separately reviewed new
   version + tag. Fails closed on unavailable OIDC, an unconfigured trusted

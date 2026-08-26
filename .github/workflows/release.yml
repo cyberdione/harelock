@@ -1,4 +1,4 @@
-# Release @cyberdione/harelock — npm Trusted Publishing over OIDC.
+# Release harelock — npm Trusted Publishing over OIDC.
 #
 # This workflow is PRODUCTION-ONLY and TAG-DRIVEN. It runs exclusively on a
 # pushed `vX.Y.Z` tag — there is deliberately NO workflow_dispatch trigger, so
@@ -18,7 +18,7 @@
 #   - trusted-publisher identity cyberdione/harelock
 #                  workflow    .github/workflows/release.yml
 #                  environment production
-#   - command                   npm publish --access public --provenance --tag latest
+#   - command                   npm publish --provenance --tag latest
 #   - no NPM_TOKEN / NODE_AUTH_TOKEN anywhere (audited; no fallback).
 #
 # Toolchain pins (deterministic Trusted Publishing requires
@@ -163,7 +163,7 @@ jobs:
         # provenance cannot be produced, this step fails closed.
         # `latest` is npm's default dist-tag; it is pinned explicitly for
         # readability — this lane must never publish under any other tag.
-        run: npm publish --access public --provenance --tag latest
+        run: npm publish --provenance --tag latest
 
       - name: Pack the release tarball
         run: npm pack

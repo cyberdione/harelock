@@ -49,7 +49,7 @@ interface VaultProviderProps {
   children: ReactNode;
   /**
    * Inject a custom `VaultClient` instance. Defaults to the singleton
-   * exported from `@cyberdione/harelock`. Tests and multi-vault
+   * exported from `harelock`. Tests and multi-vault
    * apps can pass their own instance.
    *
    * In Phase D (cross-origin iframe deployment), consumers pass an

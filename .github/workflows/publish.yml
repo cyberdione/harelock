@@ -1,4 +1,4 @@
-# Publish @cyberdione/harelock — npm Trusted Publishing over OIDC.
+# Publish harelock — npm Trusted Publishing over OIDC.
 #
 # This workflow is STAGING-ONLY and MANUALLY TRIGGERED. It deliberately does
 # NOT publish on push to main, so an unreviewed merge-to-main can never mutate
@@ -18,7 +18,7 @@
 #   - trusted-publisher identity cyberdione/harelock
 #                  workflow    .github/workflows/publish.yml
 #                  environment staging
-#   - command                   npm publish --access public --provenance --tag staging
+#   - command                   npm publish --provenance --tag staging
 #   - no NPM_TOKEN / NODE_AUTH_TOKEN anywhere (audited; no fallback).
 #
 # Steady-state versioning — staging prereleases are deterministically
@@ -182,7 +182,7 @@ jobs:
         # produces the Sigstore attestation. If the trusted publisher is not
         # configured for (cyberdione/harelock, publish.yml, staging), or
         # provenance cannot be produced, this step fails closed.
-        run: npm publish --access public --provenance --tag staging
+        run: npm publish --provenance --tag staging
 
       - name: Upload publish evidence
         uses: actions/upload-artifact@v7

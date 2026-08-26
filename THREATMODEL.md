@@ -152,7 +152,7 @@ Serve the aegis-vault wasm + unlock widget at a separate origin (e.g. `vault.cyb
 
 Communication happens over `postMessage`, so every `handle.sign(bytes)` call is an RPC round-trip. The host page sees only `{ signature }` results, never key material. **This is the same architecture Stripe Elements, Plaid Link, Google Sign-In, and PayPal credential prompts use for exactly this reason.**
 
-Phase D requires a deployment change (a new origin) but no API change. Consumer code written against `VaultClient` today will work unchanged — only the import line changes from `@cyberdione/harelock` to `@cyberdione/harelock/iframe-host`.
+Phase D requires a deployment change (a new origin) but no API change. Consumer code written against `VaultClient` today will work unchanged — only the import line changes from `harelock` to `harelock/iframe-host`.
 
 ### Phase B — Wanix worker isolation
 Run the vault Rust core as a WASI binary inside a Wanix worker process. Even within a single origin, the main thread and the vault have separate WebAssembly linear memories. `Phase B + Phase D` combined is the strongest deployment: a cross-origin iframe containing a Wanix worker, isolated at both boundaries.
@@ -195,7 +195,7 @@ KDF parameters are deliberately tuned to take ~500ms-1s on a midrange laptop in 
 
 ## Supply chain and distribution
 
-The npm package `@cyberdione/harelock` is **prebuilt**: compiled JS
+The npm package `harelock` is **prebuilt**: compiled JS
 (`dist/`) and wasm-bindgen output (`pkg/`) are included in the published
 tarball, so a consumer's `npm install` never compiles Rust or runs `wasm-pack`,
 `capnproto`, or `tsc`. There is no `prepare`/install lifecycle hook. This

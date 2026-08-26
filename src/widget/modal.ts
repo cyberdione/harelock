@@ -5,7 +5,7 @@
  * Renders the create / unlock / ephemeral flow using vanilla DOM inside
  * an open shadow root. Consumers drop `<aegis-vault-modal></aegis-vault-modal>`
  * into their markup and the widget wires itself to the singleton `vault`
- * from `@cyberdione/harelock` by default.
+ * from `harelock` by default.
  *
  * **Shadow DOM is for encapsulation, not security.** See `THREATMODEL.md`.
  * It isolates the widget's styles and markup from the host page, but does
