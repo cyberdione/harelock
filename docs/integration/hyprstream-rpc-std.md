@@ -106,7 +106,7 @@ impl VfsShell {
 After the split lands, cyberdione's envelope signing becomes:
 
 ```ts
-import { vault } from '@cyberdione/aegis-vault-web';
+import { vault } from '@cyberdione/harelock';
 import * as hyprstream from '../wasm/hyprstream-rpc-std/hyprstream_rpc_std.js';
 
 const handle = await vault.identityOpen('hyprstream-rpc-envelope-v1');
@@ -166,7 +166,7 @@ Cross-verification with the existing test suite:
 1. **Phase A.0 (this doc)** — land the split in `Hyprstream/crates/hyprstream-rpc-std/`, release as `hyprstream-rpc-std 0.X+1`
 2. **Phase A.2** — cyberdione updates its `scripts/build-wasm.sh` to fetch the new version, wires the new exports into `wasm-session.ts` / `client.ts` / `HyprstreamRpcContext.tsx`, wraps the provider tree in `<VaultProvider>`, migrates `AuthContext` + `HyprstreamHostContext` from localStorage to vault pages. See cyberdione's internal plan at `~/.claude/plans/atomic-wandering-stroustrup.md` for the full wire-up list.
 
-Phase A.0 is the upstream blocker. Until it lands, cyberdione can install `@cyberdione/aegis-vault-web` as a dep and use it for page storage (LLM secrets, OAuth tokens), but cannot move the signing identity into the vault.
+Phase A.0 is the upstream blocker. Until it lands, cyberdione can install `@cyberdione/harelock` as a dep and use it for page storage (LLM secrets, OAuth tokens), but cannot move the signing identity into the vault.
 
 ## What this does NOT require
 

@@ -15,10 +15,10 @@
 -->
 <script type="module">
   // Side-effect import: registers the <aegis-vault-modal> custom element.
-  import '../../packages/aegis-vault-web/dist/widget/index.js';
+  import '../../dist/widget/index.js';
 
   // Core API, for reading/writing pages and opening identities.
-  import { vault } from '../../packages/aegis-vault-web/dist/index.js';
+  import { vault } from '../../dist/index.js';
 
   // Listen for lifecycle events on the modal element.
   const modal = document.querySelector('aegis-vault-modal');
@@ -96,7 +96,7 @@
 <hr>
 <p><small>This example loads the built <code>dist/</code> output from the sibling package.
 From the aegis-vault repo root, run
-<code>cd packages/aegis-vault-web &amp;&amp; npm run build</code>
+<code>npm run build</code>
 then <code>python3 -m http.server</code> and navigate to <code>docs/examples/vanilla.html</code>.</small></p>
 </body>
 </html>

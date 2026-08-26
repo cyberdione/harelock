@@ -1,4 +1,4 @@
-# Publish @cyberdione/aegis-vault-web — npm Trusted Publishing over OIDC.
+# Publish @cyberdione/harelock — npm Trusted Publishing over OIDC.
 #
 # This workflow is STAGING-ONLY and MANUALLY TRIGGERED. It deliberately does
 # NOT publish on push to main, so an unreviewed merge-to-main can never mutate
@@ -7,15 +7,17 @@
 # job aborts unless the SHA-derived version matches, so the exact version is
 # confirmed before any mutation.
 #
-# Production (`latest`) is intentionally NOT implemented here. The existing
-# `v0.4.0` tag is not moved or republished. A future production release
-# requires a separately reviewed new version + tag in a distinct workflow.
+# Production (`latest`) is handled by the separate tag-driven
+# `.github/workflows/release.yml` — pushing a protected `vX.Y.Z` tag publishes
+# the exact reviewed version under the `latest` dist-tag and creates the
+# GitHub Release. This staging lane never touches `latest`.
 #
 # Authentication — npm Trusted Publishing, no persistent token:
 #   - public registry           https://registry.npmjs.org/
 #   - permissions.id-token      write
-#   - trusted-publisher identity cyberdione/aegis-vault
+#   - trusted-publisher identity cyberdione/harelock
 #                  workflow    .github/workflows/publish.yml
+#                  environment staging
 #   - command                   npm publish --access public --provenance --tag staging
 #   - no NPM_TOKEN / NODE_AUTH_TOKEN anywhere (audited; no fallback).
 #
@@ -144,6 +146,9 @@ jobs:
       - name: Build prebuilt artifacts (wasm + ts + integrity)
         run: npm run build
 
+      - name: Run TS shim unit tests
+        run: npm run test:ts
+
       - name: Smoke-test the packed tarball before publish
         run: npm run smoke
 
@@ -175,14 +180,14 @@ jobs:
         # With id-token: write + registry-url and NO NODE_AUTH_TOKEN, the npm
         # CLI performs the OIDC exchange for a one-time credential. --provenance
         # produces the Sigstore attestation. If the trusted publisher is not
-        # configured for (cyberdione/aegis-vault, publish.yml, staging), or
+        # configured for (cyberdione/harelock, publish.yml, staging), or
         # provenance cannot be produced, this step fails closed.
         run: npm publish --access public --provenance --tag staging
 
       - name: Upload publish evidence
         uses: actions/upload-artifact@v7
         with:
-          name: aegis-vault-publish-staging-${{ github.run_number }}
+          name: harelock-publish-staging-${{ github.run_number }}
           path: |
             dist/integrity.json
             *.tgz

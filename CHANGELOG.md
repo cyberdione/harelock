@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to aegis-vault will be documented in this file.
+All notable changes to harelock will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **API not stable until 1.0.** Minor versions before 1.0 may break API.
 
 ## [Unreleased]
+
+## [0.5.0] — 2026-08-26
+
+### Changed — package renamed (BREAKING for consumers)
+- **The npm package is renamed `@cyberdione/aegis-vault-web` →
+  `@cyberdione/harelock`**; the repository moved to
+  `github.com/cyberdione/harelock`. Update your dependency and every import
+  specifier (`@cyberdione/harelock`, `/widget`, `/react`, `/types`,
+  `/webauthn`). Subpath exports and the API surface are otherwise unchanged.
+- **Deliberate non-renames — on-disk storage identity is unchanged.** The
+  Rust crate stays `aegis-vault` (and everything derived from it:
+  `crates/aegis-vault/`, `pkg/aegis_vault*.js/wasm`), and the runtime storage
+  identities stay put: the IndexedDB database name `'aegis-vault'`, the
+  BroadcastChannel name `'aegis-vault'`, and the IDB record key prefixes.
+  **Existing vaults open exactly as before — no data migration is needed for
+  the rename.** Renaming storage keys would be a data-migration decision,
+  not cosmetics, and is intentionally not part of this release.
+
+### Added — production release workflow
+- `.github/workflows/release.yml`: **tag-driven production lane**. Pushing a
+  protected `vX.Y.Z` tag builds with the same pinned toolchain, runs the TS
+  tests + smoke test, fails closed unless the tag-derived version matches
+  `package.json` exactly, then publishes
+  `npm publish --access public --provenance --tag latest` via OIDC Trusted
+  Publishing (no npm token) and creates the GitHub Release with the tarball +
+  `dist/integrity.json` attached. Staging stays on the manually-dispatched
+  `publish.yml`, which now also runs `npm run test:ts` before the smoke test.
 
 ### Changed — page API revision (BREAKING rename + additive features)
 - **Renamed: the vestigial `Bytes` suffix is gone.** `pageGetBytes` →
@@ -44,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `exists()` only needs the IDB `meta-v1` key check, so it no longer awaits
   wasm init — probing for an existing vault skips the wasm startup cost.
 
-### Changed — per-entry page storage (blob format v3, breaking at rest, auto-migrated)
+### Changed — per-entry page storage (blob format v3, breaking at rest, auto-migrated) (PR #20)
 - **Each page entry is now its own AEAD-sealed IDB record.** Previously every
   write re-serialized and re-encrypted the whole page (blob format v2), so a
   single-key write cost O(page) and a session with a stale in-memory page
@@ -161,7 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `"prepare": "npm run build"` from package.json (replaced by
   `"prepublishOnly"` for publish-time builds).
 
-### Added — ML-DSA-65 hybrid identity slot
+### Added — ML-DSA-65 hybrid identity slot (#19)
 - `PurposeIdentity` now also derives an **ML-DSA-65 (FIPS 204)** keypair per purpose, under its own HKDF info label (`"ml-dsa-65\0" || purpose`), cryptographically independent of the Ed25519 key for the same purpose. `pqPubkey()` returns the 1952-byte encoded verifying key; `pqSign()` returns a fixed 3309-byte deterministic signature (empty context, no prehash). Both are exposed on the identity handle (`identityOpen`) and on the `IdentityHandleClient` interface — as **optional** members so existing external implementers keep compiling.
 - Pairwise compile-time injectivity guard: the `ml-dsa-65\0` label is registered in the existing `is_valid_alg_label` assertion plus a new `labels_injective(ED25519, MLDSA65)` const assertion, so a prefix collision between labels is a build error.
 

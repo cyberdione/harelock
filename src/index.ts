@@ -1,5 +1,5 @@
 /**
- * @cyberdione/aegis-vault-web — encrypted browser identity vault.
+ * @cyberdione/harelock — encrypted browser identity vault.
  *
  * Vanilla TypeScript core. Runs in any browser context — framework-free.
  * This is the canonical entry point; React / Vue / other framework adapters
@@ -669,7 +669,7 @@ export const DEVICE_PURPOSE = 'cyberdione-device-v1';
 
 /**
  * Singleton instance for apps that want one global vault. The default vault
- * used by `@cyberdione/aegis-vault-web/widget` and `@cyberdione/aegis-vault-web/react`.
+ * used by `@cyberdione/harelock/widget` and `@cyberdione/harelock/react`.
  *
  * Apps that need multiple isolated vault instances (rare; multi-vault is a
  * v2 feature) can construct their own `AegisVault` directly.

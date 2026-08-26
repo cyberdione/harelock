@@ -16,8 +16,8 @@
  */
 
 import { useEffect, useState } from 'react';
-import { VaultProvider, useVault } from '@cyberdione/aegis-vault-web/react';
-import type { IdentityHandleClient } from '@cyberdione/aegis-vault-web';
+import { VaultProvider, useVault } from '@cyberdione/harelock/react';
+import type { IdentityHandleClient } from '@cyberdione/harelock';
 
 export function App() {
   return (
