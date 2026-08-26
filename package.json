@@ -74,8 +74,5 @@
     "browser",
     "indexeddb",
     "hsm"
-  ],
-  "publishConfig": {
-    "provenance": true
-  }
+  ]
 }

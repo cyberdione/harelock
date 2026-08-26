@@ -37,68 +37,81 @@ wasm-bindgen output (`pkg/`) are included in the tarball. Installing it does
 
 **Production (`latest`) does not exist yet.** There is no published `latest`
 dist-tag and no production release. A future production release requires a
-separately reviewed new version + protected `vX.Y.Z` tag; until then, install a
-staging prerelease for integration only.
+separately reviewed new version + a signed `vX.Y.Z` tag, published locally by
+a maintainer (see [Release policy](#release-policy)); until then, consume a
+prerelease for integration only.
 
 ```jsonc
 // package.json — when a production release exists, pin exact, never a range:
-// "harelock": "0.4.0"
+// "harelock": "0.5.0"
 // (no exact production version is published yet)
 ```
 
-```bash
-# Pre-release / integration consumption. A maintainer manually dispatches the
-# publish workflow against a reviewed commit, so each staging version maps to
-# one exact source commit. Do not use in production.
-npm install harelock@staging
-```
+### Pre-release / integration consumption
 
-| Dist-tag | Status | Source | Provenance | Use |
-| --- | --- | --- | --- | --- |
-| `latest` | **not published** | (future) protected `vX.Y.Z` tag | (future) OIDC | production (pin exact, when it exists) |
-| `staging` — bootstrap | one-time | locally authenticated publish of the reviewed prerelease | **none** (local build) | integration only |
-| `staging` — steady-state | ongoing | manual `workflow_dispatch` from a reviewed `main` commit | OIDC `--provenance` | integration only |
+There is **no registry staging lane** — prereleases are not published to npm.
+Pre-release consumption is via:
 
-> Git installs (`github:cyberdione/harelock#…`) are **not** a supported
-> consumer path: the published tarball is prebuilt, so the registry package is
-> the distribution channel. For local development against a sibling clone, use
-> `npm link` after running `npm run build` locally (which *does* need the Rust
-> + capnproto toolchain — see [Contributing](#contributing)).
+- **Packed tarballs.** Run `npm pack` from a reviewed, CI-green checkout (or
+  use a tarball a maintainer packed with `scripts/release.sh --tag staging`),
+  then install the tarball directly. Do not use in production.
+  ```bash
+  npm install /path/to/harelock-<version>.tgz
+  ```
+- **Git refs for local development.** For development against a sibling clone,
+  use `npm link` after running `npm run build` locally (which *does* need the
+  Rust + capnproto toolchain — see [Build from source](#build-from-source)).
+
+> Git-URL installs (`github:cyberdione/harelock#…`) are **not** a supported
+> consumer path: the published artifact is the prebuilt tarball.
+
+### Release policy
+
+Releases are published **locally by a maintainer, interactively (npm handles
+2FA/OTP at publish time)**, via `scripts/release.sh` — never from CI. There is
+deliberately **no OIDC, no trusted publishing, no `--provenance`, and no npm
+token** anywhere in this project: publish authority never leaves the
+maintainer's machine, and CI is verify-only (release tags `v*` get the same
+verify-only CI run as any other push). A production release additionally
+requires HEAD to be a signed `vX.Y.Z` tag whose version matches `package.json`
+exactly — `scripts/release.sh` verifies the signature with `git tag -v` and
+fails closed on any mismatch.
 
 ### Verifying a release
 
-> **Provenance caveat (bootstrap).** npm Sigstore provenance can only be
-> produced from a supported CI environment with a configured trusted publisher.
-> The **first** staging publication is a locally authenticated bootstrap and
-> **intentionally has no provenance**; steady-state OIDC provenance
-> (`--provenance` from `publish.yml`) begins only after the package exists on
-> the registry AND the npm trusted publisher + `staging` GitHub environment are
-> configured. The byte-level `dist/integrity.json` manifest below covers every
-> release from the first bootstrap onward.
+Release verifiability rests on **signed git tags** and a **byte-level
+integrity manifest with a reproducible rebuild** — not on CI-held publish
+authority (see [Release policy](#release-policy)):
 
-Every release carries integrity evidence; steady-state releases additionally
-carry provenance:
-
-1. **npm provenance** *(steady-state only — see caveat above)* — once OIDC
-   Trusted Publishing is configured, publishes run from CI with `--provenance`
-   (no stored token), attesting each tarball to its source commit and workflow
-   run via Sigstore. Verify with:
+1. **Signed tag.** Every production release is a maintainer-signed `vX.Y.Z`
+   tag on the exact released commit, and the tag's version must equal
+   `package.json`'s version (the release script enforces this). Verify:
    ```bash
-   npm audit signatures
-   npm view harelock@<version> --json   # dist.provenance field
+   git fetch --tags
+   git tag -v vX.Y.Z
    ```
-2. **`dist/integrity.json`** — a SHA-256 manifest of every shipped file **except
-   the manifest itself** (including `package.json` and `LICENSE`). `scripts/` is
-   deliberately not shipped, so run the verifier from the matching reviewed
-   source checkout against the installed/extracted package. It fails on any
-   missing, unexpected, or mismatched payload file:
+2. **Rebuild from the tag and compare the root hash.** Check out the signed
+   tag, rebuild, and confirm `dist/integrity.json`'s `summary.rootSha256`
+   matches the published tarball's — a correct rebuild reproduces the shipped
+   manifest byte-for-byte:
+   ```bash
+   git checkout vX.Y.Z
+   npm ci --ignore-scripts && npm run build
+   npm pack harelock@<version>   # download the published tarball (or use a local tgz)
+   tar -xzf harelock-<version>.tgz -C /tmp/pkg
+   diff dist/integrity.json /tmp/pkg/package/dist/integrity.json
+   ```
+3. **`dist/integrity.json`** — a SHA-256 manifest of every shipped file
+   **except the manifest itself** (including `package.json` and `LICENSE`).
+   `scripts/` is deliberately not shipped, so run the verifier from the
+   matching reviewed source checkout against the installed/extracted package.
+   It fails on any missing, unexpected, or mismatched payload file:
    ```bash
    # from a checkout of the source at the version you installed:
    git clone https://github.com/cyberdione/harelock && cd harelock
-   git checkout <commit-for-the-installed-staging-version>
+   git checkout vX.Y.Z   # the signed tag for the installed version
    node scripts/verify-integrity.mjs /path/to/consumer/node_modules/harelock
    # — or, against a freshly unpacked tarball:
-   npm pack harelock@<version>   # or use a local tgz
    tar -xzf <tarball> -C /tmp/pkg && node scripts/verify-integrity.mjs /tmp/pkg/package
    ```
 

@@ -7,14 +7,15 @@
 // ships (package.json, LICENSE). So changes to exports, lifecycle scripts,
 // package identity, or the license are all detectable by the verifier.
 //
-// This is the package-side integrity evidence that accompanies npm Sigstore
-// provenance:
-//   - npm provenance (--provenance) ties a published tarball to the exact git
-//     commit + workflow run that built it (source attestation). Steady-state
-//     provenance requires the package + trusted-publisher/environment to exist.
+// This is the package-side integrity evidence for the release. There is
+// deliberately no CI provenance in this project (OIDC trusted publishing was
+// evaluated and rejected — publish authority never leaves the maintainer's
+// machine); verifiability comes from signed git tags plus this manifest:
+//   - The signed vX.Y.Z tag ties the release to an exact reviewed commit.
 //   - integrity.json lets a consumer or auditor independently verify that the
 //     shipped dist/ + pkg/ + package.json + LICENSE bytes match a recorded
-//     digest, file by file.
+//     digest, file by file — and a reproducible rebuild from the signed tag
+//     must reproduce this manifest's rootSha256.
 //
 // The manifest ships at dist/integrity.json (exposed via the ./integrity.json
 // subpath export). Re-running `npm run integrity` after any rebuild regenerates

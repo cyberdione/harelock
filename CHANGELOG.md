@@ -27,15 +27,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the rename.** Renaming storage keys would be a data-migration decision,
   not cosmetics, and is intentionally not part of this release.
 
-### Added — production release workflow
-- `.github/workflows/release.yml`: **tag-driven production lane**. Pushing a
-  protected `vX.Y.Z` tag builds with the same pinned toolchain, runs the TS
-  tests + smoke test, fails closed unless the tag-derived version matches
-  `package.json` exactly, then publishes
-  `npm publish --provenance --tag latest` via OIDC Trusted
-  Publishing (no npm token) and creates the GitHub Release with the tarball +
-  `dist/integrity.json` attached. Staging stays on the manually-dispatched
-  `publish.yml`, which now also runs `npm run test:ts` before the smoke test.
+### Added — owner-local release machinery
+- `scripts/release.sh`: **owner-local, interactive release gate** — the only
+  supported way to publish. For `latest` it requires HEAD to be exactly a
+  maintainer-signed `vX.Y.Z` tag (verified with `git tag -v`, fail closed)
+  whose version matches `package.json` exactly, requires a clean tree, prints
+  the toolchain (warning below node 22 / npm 10.9), then runs the full chain
+  in order — `npm ci --ignore-scripts` → build → `test:ts` → smoke →
+  `npm pack` (+ sha256 of the tarball) → `npm publish --dry-run` — and only
+  then prompts for interactive confirmation before the real
+  `npm publish --tag <dist-tag>` (npm handles OTP/2FA interactively against
+  the maintainer's existing `npm login` session). `--tag staging` supports an
+  owner-run staging prerelease (`<version>-staging.g<12-hex-sha>`) without any
+  registry staging lane.
+- **OIDC trusted publishing was evaluated and deliberately rejected.** No
+  CI-held publish authority, no OIDC token exchange, no `--provenance`, and no
+  npm tokens anywhere — publishing never leaves the maintainer's machine and
+  CI is verify-only (release tags `v*` now trigger the same verify-only CI
+  run). The previously drafted OIDC staging lane (`publish.yml`) and
+  tag-driven production lane (`release.yml`) were removed before ever running;
+  registry staging prereleases no longer exist — pre-release consumption is
+  via `npm pack` tarballs or git refs. See README "Release policy" and
+  THREATMODEL "Supply chain and distribution".
 
 ### Changed — page API revision (BREAKING rename + additive features)
 - **Renamed: the vestigial `Bytes` suffix is gone.** `pageGetBytes` →
@@ -140,27 +153,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/smoke-pack.mjs`: consumer-install smoke test — packs the tarball,
   installs it in a clean project with sentinel `wasm-pack`/`cargo`/`rustc`/
   `capnp`/`tsc` shims on `PATH`, and asserts none fire.
-- `.github/workflows/publish.yml`: **staging-only, manually triggered**
-  (`workflow_dispatch`) release workflow. It deliberately does NOT publish on
-  push to main, so an unreviewed merge cannot mutate the registry; the
-  dispatcher must supply the exact SHA-derived version and the job aborts on
-  mismatch (explicit approval gate). Authenticates via **npm Trusted Publishing
-  over OIDC** — no npm token or `NPM_TOKEN`/`NODE_AUTH_TOKEN` secret of any
-  kind; `npm publish --provenance --tag staging`. Production
-  (`latest`) is intentionally NOT implemented; the existing `v0.4.0` tag is not
+- **Registry staging lane removed.** The earlier draft of this release added a
+  manually-triggered CI staging workflow; it (and the tag-driven production
+  workflow) were removed before ever running when OIDC trusted publishing was
+  rejected — see "Added — owner-local release machinery" above. Production
+  (`latest`) remains unpublished; the existing `v0.4.0` tag is not
   moved/reused — a future production release needs a separately reviewed new
-  version + tag. Fails closed on unavailable OIDC, an unconfigured trusted
-  publisher (the publish is rejected), version mismatch, or absent prebuilt
-  artifacts.
-- Exact toolchain pins for deterministic Trusted Publishing: Node 24, npm
-  11.6.2 (Trusted Publishing needs npm ≥ 11.5.1 / Node ≥ 22.14), Rust 1.97.0,
-  wasm-pack 0.13.1. No floating `stable`/`latest` toolchain selectors.
+  version + signed tag.
+- Toolchain reproducibility without pinned CI runners: `scripts/release.sh`
+  prints the exact node / npm / rustc / wasm-pack / capnp versions used for
+  each release (warning below node 22 / npm 10.9), and consumers verify via
+  reproducible rebuild against the signed tag and `dist/integrity.json`.
 
 ### Fixed — review r2 (PR #16)
-- OIDC preflight no longer aborts every run: the runner-provided
-  `ACTIONS_ID_TOKEN_REQUEST_*` variables are checked inside a bash step
-  (`set -euo pipefail`, both URL and token, neither printed), not via GitHub's
-  `env` expression context (which never holds runner process variables).
+- (Superseded: the OIDC preflight fix for the drafted CI publish workflow is
+  moot — the OIDC lanes were removed before first use when trusted publishing
+  was rejected; see "Added — owner-local release machinery".)
 - `dist/integrity.json` now covers **every shipped file except itself** —
   including `package.json` and `LICENSE` (so exports/lifecycle/identity/license
   changes are detected). The verifier (`scripts/verify-integrity.mjs`) now
@@ -170,16 +178,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the canonical form npm rewrites during packing), so source == packed bytes.
 - `scripts/build-wasm.sh` header corrected: it is a contributor/CI build
   script only; consumers never rebuild or invoke an install hook.
-- Docs reconcile the bootstrap reality: no published `latest` exists; the first
-  staging publication is locally authenticated and **has no provenance**;
-  steady-state OIDC provenance begins only after the package + trusted
-  publisher + `staging` environment exist. The `environment: staging` label is
-  documented as requiring operator-configured protection before any dispatch.
+- (Superseded: the "docs reconcile the bootstrap reality" fix described the
+  OIDC bootstrap plan; that plan was rejected — publishing is now always
+  owner-local and interactive, with no provenance concept at any stage. See
+  README "Release policy".)
 
 ### Changed — release line and lockfile metadata
 - Advance the dev/release line to **0.4.1** (`package.json` + root
   `package-lock.json` metadata). The existing `v0.4.0` tag is unchanged and
-  not reused; no `v0.4.1` tag is created (staging prereleases only).
+  not reused; no `v0.4.1` tag is created and no registry prereleases are
+  published (pre-release consumption is via `npm pack` tarballs or git refs).
 - Reconciled root `package-lock.json` metadata with the package (was stale at
   `0.3.0`). Lockfile v3 preserved; regenerated with `--package-lock-only
   --ignore-scripts` (no install-time scripts run). Only the two root `version`
