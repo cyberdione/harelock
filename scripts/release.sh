@@ -137,17 +137,24 @@ npm run test:ts
 echo "==> npm run smoke"
 npm run smoke
 echo "==> npm pack"
-npm pack
+# Capture the tarball name from npm pack's stdout (last line): scoped packages
+# are packed as `<scope>-<name>-<version>.tgz` (@ and / are NOT literal), so
+# deriving the filename from the package name by hand is a bug — ask npm.
+TARBALL=$(npm pack | tail -n1)
 
 NAME=$(node -p "require('./package.json').name")
-TARBALL="${NAME}-${VERSION}.tgz"
 [ -f "$TARBALL" ] || fail "expected tarball '$TARBALL' not found after npm pack"
 echo "==> Tarball: $TARBALL"
 sha256sum "$TARBALL"
 
 # --- 5. Publish dry-run (always) ---------------------------------------------
-echo "==> npm publish --dry-run --access public --tag $DIST_TAG"
-npm publish --dry-run --access public --tag "$DIST_TAG"
+# --ignore-scripts on BOTH publish invocations: package.json's prepublishOnly
+# re-runs `npm run build`, which would make the published tarball a DIFFERENT
+# build than the one smoke-tested and hashed above. This script already ran
+# the full chain itself; the hook stays as the safety net for anyone who
+# publishes by hand outside this script.
+echo "==> npm publish --dry-run --ignore-scripts --access public --tag $DIST_TAG"
+npm publish --dry-run --ignore-scripts --access public --tag "$DIST_TAG"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "==> --dry-run: stopping before the real publish. Nothing was published."
@@ -168,6 +175,6 @@ esac
 # deliberate policy (see header). npm handles OTP/2FA interactively against
 # the owner's existing `npm login` session; this script never touches a
 # credential.
-echo "==> npm publish --access public --tag $DIST_TAG"
-npm publish --access public --tag "$DIST_TAG"
+echo "==> npm publish --ignore-scripts --access public --tag $DIST_TAG"
+npm publish --ignore-scripts --access public --tag "$DIST_TAG"
 echo "==> Published $NAME@$VERSION (dist-tag: $DIST_TAG)."

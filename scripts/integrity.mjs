@@ -42,11 +42,12 @@ for (const rel of files) {
 records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
 const totalBytes = records.reduce((n, r) => n + r.size, 0);
-const pkgVersion = JSON.parse(await readFile(join(PKG_ROOT, 'package.json'), 'utf8')).version;
+const pkgJson = JSON.parse(await readFile(join(PKG_ROOT, 'package.json'), 'utf8'));
+const pkgVersion = pkgJson.version;
 const manifest = {
   algorithm: 'sha256',
   encoding: 'base64url-sri',
-  package: '@cyberdione/harelock',
+  package: pkgJson.name,
   generatedForVersion: pkgVersion,
   coverage: 'Every file shipped by `npm pack` except this manifest (dist/integrity.json is self-excluded). Includes package.json and LICENSE.',
   note: 'Verify with scripts/verify-integrity.mjs. The verifier fails on any missing, unexpected, or mismatched payload file.',

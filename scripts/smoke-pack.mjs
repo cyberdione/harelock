@@ -38,7 +38,9 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PKG_ROOT = dirname(fileURLToPath(import.meta.url)) + '/..';
-const PKG_NAME = '@cyberdione/harelock';
+// Read the package name from package.json — never hardcode it (a rename
+// desync here silently smoke-tests the wrong package).
+const PKG_NAME = JSON.parse(readFileSync(join(PKG_ROOT, 'package.json'), 'utf8')).name;
 let failures = 0;
 const ok = (m) => console.log('  ✓ ' + m);
 const bad = (m) => {
